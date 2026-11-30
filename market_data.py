@@ -68,11 +68,12 @@ def market_quote(instrument_id, exchange="NSEEQ"):
 
 
 def market_depth(instrument_id, exchange="NSEEQ"):
-    """Top-of-book depth (bid/ask levels). Same payload shape as marketquotes."""
-    payload = [{
+    """Order-book depth (bid/ask levels). Unlike marketquotes, the payload is a
+    single object, not a list (a list returns HTTP 400 with an empty body)."""
+    payload = {
         "exchange": exchange,
         "instrumentId": str(instrument_id),
-    }]
+    }
     return _post("/v1/marketdata/marketdepth", payload)
 
 

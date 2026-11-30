@@ -176,6 +176,18 @@ class TestDepthParsing(unittest.TestCase):
             self.assertEqual(b[0][:2], [69.9, 210000], body)
             self.assertEqual(a[0][:2], [69.95, 500], body)
 
+    def test_marketdepth_payload_is_an_object(self):
+        import market_data
+        seen = {}
+        old = market_data._post
+        market_data._post = lambda path, payload, timeout=20: seen.update(path=path, payload=payload) or (200, {})
+        try:
+            market_data.market_depth(6792)
+        finally:
+            market_data._post = old
+        self.assertEqual(seen["path"], "/v1/marketdata/marketdepth")
+        self.assertEqual(seen["payload"], {"exchange": "NSEEQ", "instrumentId": "6792"})
+
     def test_real_quote_has_no_levels(self):
         import svie_data as sd
         q = {"status": "Ok", "result": [{"ltp": 69.91, "tradedVolume": 1381827, "close": 68.1, "bestBidPrice": 69.92,
