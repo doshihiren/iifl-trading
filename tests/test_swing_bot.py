@@ -211,3 +211,58 @@ class TestDepthParsing(unittest.TestCase):
         self.assertEqual(hb["depth_levels"], 2)
         self.assertEqual(bot.prev_close, 68.1)
         self.assertEqual(hb["walls"]["BID"][0]["price"], 69.9)
+
+
+class TestScalp(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+        sb.ensure_schema()
+        with db.tx() as c:
+            for t in ("swing_lots", "swing_orders", "swing_events", "swing_state"):
+                c.execute(f"DELETE FROM {t}")
+        self.clk = Clock()
+        self.bot = sb.SwingBot(now_fn=self.clk)
+        rising = history()
+        rising[-1]["close"] = 66.5                     # last minute up -> RSI rising
+        self.bot.warmup(history_fn=lambda d0, d1: rising)
+        self.vol = 1_000_000
+
+    def q(self, ltp, bids, asks, vwap=65.0, step=1):
+        self.vol += 500
+        body = {"status": "Ok", "result": [{"ltp": ltp, "tradedVolume": self.vol, "averageTradedPrice": vwap, "close": 66.0}]}
+        depth = {"result": [{"bids": [{"price": p, "quantity": q} for p, q in bids],
+                             "asks": [{"price": p, "quantity": q} for p, q in asks]}]}
+        self.bot.on_quote(body, depth)
+        self.clk.step(step)
+
+    def test_scalp_buys_10_and_sells_at_half_percent(self):
+        heavy_bid = [(66.50, 20000), (66.45, 15000)]
+        thin_ask = [(66.55, 3000), (66.60, 2000)]
+        self.q(66.55, heavy_bid, thin_ask)
+        o = db.rows("SELECT * FROM swing_orders")
+        self.assertEqual((o[0]["kind"], o[0]["qty"], o[0]["limit_px"]), ("SCALP", 10, 66.50))
+        self.q(66.50, heavy_bid, thin_ask)               # trades at our bid -> filled
+        lot = sb.open_lots()[0]
+        self.assertEqual(lot["kind"], "SCALP")
+        self.assertAlmostEqual(lot["target"], 66.84)      # +0.5% rounded up to the tick
+        self.q(66.84, [(66.80, 100)], [(66.84, 100)])
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_lots WHERE kind='SCALP' AND open_qty=0"), 1)
+        self.assertGreater(sb.summary(66.84)["by_kind"]["SCALP"]["gross"], 0)
+
+    def test_one_order_per_second_max_three_open(self):
+        heavy_bid = [(66.50, 20000)]
+        thin_ask = [(66.55, 3000)]
+        for _ in range(10):
+            self.q(66.55, heavy_bid, thin_ask, step=0.5)  # 2 quotes per second, never filled
+        self.assertLessEqual(db.scalar("SELECT COUNT(*) FROM swing_orders WHERE status='OPEN'"), 3)
+
+    def test_no_scalp_when_book_balanced_or_below_vwap(self):
+        self.q(66.55, [(66.50, 5000)], [(66.55, 5000)])
+        self.q(66.55, [(66.50, 20000)], [(66.55, 3000)], vwap=67.0)
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders"), 0)
+        self.assertIn("VWAP", sb.get_state("heartbeat")["scalp"])
+
+    def test_scalp_off(self):
+        sb.set_state("params", {"sc_enabled": 0})
+        self.q(66.55, [(66.50, 20000)], [(66.55, 3000)])
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders"), 0)

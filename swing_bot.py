@@ -47,7 +47,7 @@ BOT_DEFAULTS = {
     "capital": 2_000_000.0,
     "brokerage_per_order": 20.0,
     "tick": 0.01,
-    "poll_sec": 3.0,
+    "poll_sec": 1.0,
     "last_buy_time": "15:20",
 }
 
@@ -73,7 +73,13 @@ CREATE TABLE IF NOT EXISTS swing_state (key TEXT PRIMARY KEY, value TEXT);
 
 
 def ensure_schema():
-    db.conn().executescript(SCHEMA)
+    c = db.conn()
+    c.executescript(SCHEMA)
+    for table in ("swing_lots", "swing_orders"):          # added 30 Nov: WALL vs SCALP
+        cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
+        if "kind" not in cols:
+            c.execute(f"ALTER TABLE {table} ADD COLUMN kind TEXT NOT NULL DEFAULT 'WALL'")
+    c.commit()
 
 
 # ------------------------------------------------------------------ settings / state
@@ -120,8 +126,12 @@ def validate_params(raw):
         raise ValueError("Order sizes must be 100 ≤ base ≤ mid ≤ strong ≤ 1500")
     if p["sw_underwater_cap"] > p["capital"]:
         raise ValueError("Underwater cap cannot be above capital")
-    if p["poll_sec"] < 2:
-        raise ValueError("Poll every 2 seconds or slower")
+    if p["poll_sec"] < 1:
+        raise ValueError("Poll every 1 second or slower")
+    if not 1 <= p["sc_qty"] <= 1500:
+        raise ValueError("Scalp qty must be 1–1500")
+    if p["sc_order_gap_sec"] < 1:
+        raise ValueError("At most one scalp order per second")
     return out
 
 
@@ -155,6 +165,10 @@ def summary(price=None):
         "underwater": round(sr.underwater_value([(l["open_qty"], l["entry"]) for l in lots], price or 0), 2) if price else None,
         "underwater_cap": p["sw_underwater_cap"], "open_lots": len(lots),
         "open_qty": sum(l["open_qty"] for l in lots), "closed_lots": len(closed),
+        "by_kind": {k: {"closed": sum(1 for l in closed if l["kind"] == k),
+                        "gross": round(sum(l["sold_value"] - (l["qty"] - l["open_qty"]) * l["entry"]
+                                           for l in db.rows("SELECT * FROM swing_lots") if l["kind"] == k), 2),
+                        "open": sum(1 for l in lots if l["kind"] == k)} for k in ("WALL", "SCALP")},
     }
 
 
@@ -218,6 +232,8 @@ class SwingBot:
         self.last_quote = None
         self.cum_vol = None
         self.last_block = None
+        self.last_scalp = None
+        self.scalp_note = None
 
     # ---- daily warm-up: recent 1-minute candles for RSI / volume, yesterday's close
     def warmup(self, history_fn=None):
@@ -279,10 +295,25 @@ class SwingBot:
 
         if sell_wall:
             self._book_on_sell_wall(ts, best_ask or ltp, p)
+        vwap = None
+        try:
+            item = (body.get("result") or [{}])[0]
+            vwap = float(item.get("averageTradedPrice") or 0) or None
+        except (AttributeError, TypeError, ValueError, IndexError):
+            pass
+        info["vwap"] = vwap
         if buy_wall and best_bid:
             why = self._try_buy(now, ts, best_bid, rsi, rsi_p, p)
             self.last_block = f"{why} ({now:%H:%M:%S})" if why else None
+        elif best_bid:
+            ok, detail = sr.scalp_signal(p, bids, asks, ltp, vwap, rsi, rsi_p)
+            self.scalp_note = detail
+            if ok:
+                why = self._try_scalp(now, ts, best_bid, rsi, p, detail)
+                if why:
+                    self.last_block = f"scalp: {why} ({now:%H:%M:%S})"
         info["block"] = self.last_block
+        info["scalp"] = self.scalp_note
         set_state("heartbeat", info)
 
     def _traded_since(self, vol0):
@@ -324,8 +355,8 @@ class SwingBot:
     def _try_buy(self, now, ts, best_bid, rsi, rsi_p, p):
         if now.strftime("%H:%M") > p["last_buy_time"]:
             return "after last buy time"
-        if db.scalar("SELECT COUNT(*) FROM swing_orders WHERE side='BUY' AND status='OPEN'"):
-            return "a buy order is already open"
+        if db.scalar("SELECT COUNT(*) FROM swing_orders WHERE side='BUY' AND status='OPEN' AND kind='WALL'"):
+            return "a wall buy order is already open"
         qty = sr.order_qty(p, rsi is not None and rsi_p is not None and rsi > rsi_p,
                            self.minutes.vol_high(p["sw_vol_high_x"]))
         lots = open_lots()
@@ -339,9 +370,37 @@ class SwingBot:
         if why:
             return why
         with db.tx() as c:
-            c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status) VALUES(?,?,?,?,?,?,?)",
-                      (MODE, ts, "BUY", qty, best_bid, json.dumps({"rsi": rsi}), "OPEN"))
-        event("ORDER", f"{MODE} BUY {qty} @ {best_bid} (limit at best bid, RSI {rsi and round(rsi)})", ts)
+            c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status, kind) "
+                      "VALUES(?,?,?,?,?,?,?,?)", (MODE, ts, "BUY", qty, best_bid, json.dumps({"rsi": rsi}), "OPEN", "WALL"))
+        event("ORDER", f"{MODE} WALL BUY {qty} @ {best_bid} (limit at best bid, RSI {rsi and round(rsi)})", ts)
+        return None
+
+    def _try_scalp(self, now, ts, best_bid, rsi, p, detail):
+        if now.strftime("%H:%M") > p["last_buy_time"]:
+            return "after last buy time"
+        if self.last_scalp and (now - self.last_scalp).total_seconds() < p["sc_order_gap_sec"]:
+            return None                                    # pacing, not a block
+        if db.scalar("SELECT COUNT(*) FROM swing_orders WHERE side='BUY' AND status='OPEN' AND kind='SCALP'") \
+                >= p["sc_max_open_orders"]:
+            return None
+        lots = open_lots()
+        last = db.row("SELECT entry FROM swing_lots ORDER BY id DESC LIMIT 1")
+        s = summary(best_bid)
+        why = sr.buy_block_reason({**p, "sw_rebuy_gap_pct": p["sc_rebuy_gap_pct"]}, price=best_bid, rsi=rsi,
+                                  prev_close=self.prev_close, lots=[(l["open_qty"], l["entry"]) for l in lots],
+                                  last_buy=last["entry"] if last and lots else None, cash=s["cash"],
+                                  capital=p["capital"], qty=int(p["sc_qty"]), killed=bool(get_state("paused", False)))
+        if why:
+            return why
+        self.last_scalp = now
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status, kind) "
+                      "VALUES(?,?,?,?,?,?,?,?)", (MODE, ts, "BUY", int(p["sc_qty"]), best_bid,
+                                                  json.dumps({"rsi": rsi, "kind": "SCALP"}), "OPEN", "SCALP"))
+        self._scalp_orders = getattr(self, "_scalp_orders", 0) + 1
+        if self._scalp_orders <= 3 or self._scalp_orders % 50 == 0:   # keep the log readable
+            event("ORDER", f"{MODE} SCALP BUY {int(p['sc_qty'])} @ {best_bid} ({detail}) "
+                           f"[{self._scalp_orders} scalp orders today]", ts)
         return None
 
     def _book_on_sell_wall(self, ts, best_ask, p):
@@ -369,15 +428,19 @@ class SwingBot:
     def _fill_buy(self, o, ts, p):
         px = o["limit_px"]
         rsi = (json.loads(o["reason"] or "{}") or {}).get("rsi")
-        tgt = sr.target_price(p, px, rsi, p["tick"])
+        kind = o["kind"] if "kind" in o.keys() else "WALL"
+        if kind == "SCALP":
+            tgt = math.ceil(round(px * (1 + p["sc_target_pct"] / 100) / p["tick"], 6)) * p["tick"]
+        else:
+            tgt = sr.target_price(p, px, rsi, p["tick"])
         ch = leg_charges(o["qty"] * px, "BUY", "DELIVERY", p["brokerage_per_order"])
         with db.tx() as c:
-            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, rsi, opened_at, charges) "
-                      "VALUES(?,?,?,?,?,?,?,?)", (MODE, o["qty"], o["qty"], px, tgt, rsi, ts, ch))
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, rsi, opened_at, charges, kind) "
+                      "VALUES(?,?,?,?,?,?,?,?,?)", (MODE, o["qty"], o["qty"], px, tgt, rsi, ts, ch, kind))
             lot_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
             c.execute("UPDATE swing_orders SET status='FILLED', done_at=?, fill_px=?, lot_id=? WHERE id=?",
                       (ts, px, lot_id, o["id"]))
-        event("FILL", f"{MODE} BOUGHT {o['qty']} @ {px} → lot #{lot_id}, target {tgt:.2f}", ts)
+        event("FILL", f"{MODE} {kind} BOUGHT {o['qty']} @ {px} → lot #{lot_id}, target {tgt:.2f}", ts)
 
     def _fill_sell(self, o, px, ts, p):
         lot = db.row("SELECT * FROM swing_lots WHERE id=?", (o["lot_id"],))
@@ -394,18 +457,19 @@ class SwingBot:
         with db.tx() as c:
             c.execute("UPDATE swing_lots SET open_qty=?, sold_value=sold_value+?, charges=charges+?, closed_at=? "
                       "WHERE id=?", (left, qty * px, ch, ts if left == 0 else None, lot["id"]))
-        event("FILL", f"{MODE} SOLD {qty} of lot #{lot['id']} @ {px:.2f} ({reason}) "
+        event("FILL", f"{MODE} {lot['kind']} SOLD {qty} of lot #{lot['id']} @ {px:.2f} ({reason}) "
                       f"profit ₹{qty * (px - lot['entry']):,.0f} before charges", ts)
 
     def _expire_orders(self, now, ts):
         p = params()
         cutoff = (now - timedelta(seconds=p["sw_limit_life_sec"])).strftime("%Y-%m-%d %H:%M:%S")
-        old = db.rows("SELECT id, side, qty, limit_px FROM swing_orders WHERE status='OPEN' AND ts < ?", (cutoff,))
+        old = db.rows("SELECT id, side, qty, limit_px, kind FROM swing_orders WHERE status='OPEN' AND ts < ?", (cutoff,))
         for o in old:
             with db.tx() as c:
                 c.execute("UPDATE swing_orders SET status='CANCELLED', done_at=? WHERE id=?", (ts, o["id"]))
-        if old:
-            event("CANCEL", f"{len(old)} unfilled limit order(s) cancelled after {p['sw_limit_life_sec']}s", ts)
+        walls = [o for o in old if o["kind"] != "SCALP"]
+        if walls:      # scalp cancels are routine – counted on the Orders tab, not logged
+            event("CANCEL", f"{len(walls)} unfilled wall order(s) cancelled after {p['sw_limit_life_sec']}s", ts)
 
     def end_of_day(self):
         ts = self.now_fn().strftime("%Y-%m-%d %H:%M:%S")

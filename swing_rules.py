@@ -44,6 +44,16 @@ DEFAULTS = {
     "sw_min_profit_pct": 0.4,      # a lot counts as "in profit" above this (covers charges)
     "sw_orders_per_min": 3,
     "sw_limit_life_sec": 20,
+    # ---- small scalp signal (added 30 Nov 2026): no 2 L wall needed
+    "sc_enabled": 1,               # 1 = on, 0 = off
+    "sc_qty": 10,                  # shares per scalp order
+    "sc_imbalance_x": 2.0,         # top-5 bid qty >= x * top-5 ask qty
+    "sc_target_pct": 0.5,          # each scalp lot sells at +0.5%
+    "sc_order_gap_sec": 1.0,       # at most one scalp order per this many seconds
+    "sc_max_open_orders": 3,       # unfilled scalp buys allowed at once
+    "sc_rebuy_gap_pct": 0.2,       # no scalp buy within this % BELOW the last buy
+    "sc_need_rsi_rising": 1,
+    "sc_need_above_vwap": 1,
 }
 
 
@@ -104,3 +114,22 @@ def lots_to_book_on_sell_wall(p, lots, price):
 def find_walls(levels, min_qty):
     """levels: [[price, qty, orders], ...] -> [(price, qty)] single levels with qty >= min_qty."""
     return [(lv[0], lv[1]) for lv in levels or [] if lv and lv[0] and lv[1] and lv[1] >= min_qty]
+
+
+def scalp_signal(p, bids, asks, ltp, vwap, rsi, rsi_prev):
+    """Small-size scalp: bid-heavy top-5 book (+ RSI rising, + above VWAP).
+    Returns (ok, detail)."""
+    if not p.get("sc_enabled"):
+        return False, "scalp off"
+    bq = sum(l[1] or 0 for l in (bids or [])[:5])
+    aq = sum(l[1] or 0 for l in (asks or [])[:5])
+    if not bq or not aq:
+        return False, "no depth"
+    ratio = bq / aq
+    if ratio < p["sc_imbalance_x"]:
+        return False, f"bid/ask {ratio:.1f}x < {p['sc_imbalance_x']}x"
+    if p.get("sc_need_rsi_rising") and not (rsi is not None and rsi_prev is not None and rsi > rsi_prev):
+        return False, f"bid/ask {ratio:.1f}x but RSI not rising"
+    if p.get("sc_need_above_vwap") and not (vwap and ltp > vwap):
+        return False, f"bid/ask {ratio:.1f}x but price not above VWAP"
+    return True, f"bid/ask {ratio:.1f}x"
