@@ -195,6 +195,65 @@ def _levels(item, *keys):
     return []
 
 
+def _level_from(x):
+    """dict -> [price, qty, orders] if it looks like a depth level, else None."""
+    if not isinstance(x, dict):
+        return None
+    keys = {k.lower(): k for k in x}
+    pk = next((keys[k] for k in keys if k == "price" or (k.endswith("price") and "avg" not in k)), None)
+    qk = next((keys[k] for k in keys if k in ("quantity", "qty") or (k.endswith("quantity") and "total" not in k)
+               or k.endswith("qty")), None)
+    if not pk or not qk:
+        return None
+    ok = next((keys[k] for k in keys if "order" in k), None)
+    return [_n(x.get(pk)), _n(x.get(qk), int), _n(x.get(ok), int) if ok else None]
+
+
+def _side_of(x, hint):
+    for k in ("transactionType", "side", "type", "buySell"):
+        v = str(x.get(k, "")).upper() if isinstance(x, dict) else ""
+        if v in ("B", "BUY", "BID"):
+            return "BID"
+        if v in ("S", "SELL", "ASK", "OFFER"):
+            return "ASK"
+    h = (hint or "").lower()
+    if "bid" in h or "buy" in h:
+        return "BID"
+    if "ask" in h or "sell" in h or "offer" in h:
+        return "ASK"
+    return None
+
+
+def find_depth(body):
+    """Pull bid / ask levels out of any IIFL depth reply shape (marketdepth or
+    marketquotes): lists of {price, quantity, orders} under bid/buy/ask/sell keys,
+    or one list with a transactionType per row. Returns (bids, asks), best first."""
+    bids, asks = [], []
+
+    def walk(o, hint):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                walk(v, k)
+        elif isinstance(o, list):
+            lv = [(x, _level_from(x)) for x in o]
+            if lv and all(l is not None for _, l in lv):
+                for x, l in lv:
+                    side = _side_of(x, hint)
+                    if side == "BID":
+                        bids.append(l)
+                    elif side == "ASK":
+                        asks.append(l)
+            else:
+                for x in o:
+                    walk(x, hint)
+    walk(body, "")
+    bids = [b for b in bids if b[0] and b[1]]
+    asks = [a for a in asks if a[0] and a[1]]
+    bids.sort(key=lambda l: -l[0])
+    asks.sort(key=lambda l: l[0])
+    return bids, asks
+
+
 def parse_quote(body):
     """IIFL marketquotes reply -> snapshot fields. Field names are read defensively;
     the raw reply is always stored too, so nothing is lost if a name differs."""
@@ -208,6 +267,8 @@ def parse_quote(body):
     depth = item.get("marketDepth") or item.get("depth") or item
     bids = _levels(depth if isinstance(depth, dict) else item, "bids", "bid", "buy", "buyDepth")
     asks = _levels(depth if isinstance(depth, dict) else item, "asks", "ask", "sell", "sellDepth")
+    if not bids and not asks:
+        bids, asks = find_depth(body)
 
     def pick(*ks):
         for k in ks:
@@ -247,20 +308,44 @@ def cmd_record_depth(a):
                 print(f"{now:%H:%M:%S} IIFL session expired – log in on the dashboard; retrying in 60s")
                 time.sleep(60)
                 continue
-            if not shown_raw:
-                print("First IIFL reply (check that depth fields are present):")
-                print(json.dumps(body, indent=1)[:1500])
-                shown_raw = True
             s = parse_quote(body)
+            dbody = None
+            try:
+                _, dbody = market_data.market_depth(iid, exchange=a.exchange)
+                b, k = find_depth(dbody)
+                if b or k:
+                    s.update(bids_json=json.dumps(b[:20]), asks_json=json.dumps(k[:20]),
+                             best_bid=b[0][0] if b else s["best_bid"], best_bid_qty=b[0][1] if b else s["best_bid_qty"],
+                             best_ask=k[0][0] if k else s["best_ask"], best_ask_qty=k[0][1] if k else s["best_ask_qty"])
+            except Exception as exc:  # depth is optional – keep the quote
+                log.warning("event=DEPTH_FETCH_FAILED error=%s", exc)
+            if not shown_raw:
+                print("First IIFL marketdepth reply:")
+                print(json.dumps(dbody, indent=1)[:3000])
+                shown_raw = True
             with db.tx() as c:
                 c.execute("INSERT OR REPLACE INTO quote_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (iid, now.strftime("%Y-%m-%d %H:%M:%S"), s["ltp"], s["volume"], s["total_buy_qty"],
                            s["total_sell_qty"], s["best_bid"], s["best_bid_qty"], s["best_ask"], s["best_ask_qty"],
-                           s["bids_json"], s["asks_json"], json.dumps(body)[:20000]))
+                           s["bids_json"], s["asks_json"], json.dumps({"quote": body, "depth": dbody})[:20000]))
         except Exception as exc:  # keep recording through network blips
             log.warning("event=DEPTH_POLL_FAILED error=%s", exc)
             print(f"{now:%H:%M:%S} poll failed: {exc}")
         time.sleep(every)
+
+
+def cmd_probe_depth(a):
+    """Print IIFL's raw replies once (works any time the IIFL session is valid)."""
+    import market_data
+    iid = a.instrument_id or resolve(a.symbol, a.exchange)[0]
+    for name, fn in (("marketquotes", market_data.market_quote), ("marketdepth", market_data.market_depth)):
+        status, body = fn(iid, exchange=a.exchange)
+        print(f"===== {name}  HTTP {status}")
+        print(json.dumps(body, indent=1)[:6000])
+    b, k = find_depth(body)
+    print(f"===== parsed: {len(b)} bid levels, {len(k)} ask levels")
+    for row in zip(b[:5], k[:5]):
+        print("  bid", row[0], "   ask", row[1])
 
 
 def main(argv=None):
@@ -274,6 +359,10 @@ def main(argv=None):
         s.add_argument("--from", dest="date_from", default="2026-09-28")
         s.add_argument("--to", dest="date_to", default="2026-11-27")
         s.add_argument("--out", help="CSV path (default /root/iifl/data/svie/...)")
+    s = sub.add_parser("probe-depth")
+    s.add_argument("--symbol", default="SBC")
+    s.add_argument("--exchange", default="NSEEQ")
+    s.add_argument("--instrument-id", default="6792")
     s = sub.add_parser("record-depth")
     s.add_argument("--symbol", default="SBC")
     s.add_argument("--exchange", default="NSEEQ")
@@ -281,7 +370,8 @@ def main(argv=None):
     s.add_argument("--every", default="5", help="seconds between polls (min 2)")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.WARNING)
-    {"fetch": cmd_fetch, "check": cmd_check, "export": cmd_export, "record-depth": cmd_record_depth}[a.cmd](a)
+    {"fetch": cmd_fetch, "check": cmd_check, "export": cmd_export, "record-depth": cmd_record_depth,
+     "probe-depth": cmd_probe_depth}[a.cmd](a)
 
 
 if __name__ == "__main__":

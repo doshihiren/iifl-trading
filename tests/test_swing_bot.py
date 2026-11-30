@@ -157,3 +157,45 @@ class TestPage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDepthParsing(unittest.TestCase):
+    """IIFL reply shapes we may meet from /marketdata/marketdepth."""
+
+    def test_shapes(self):
+        import svie_data as sd
+        shapes = [
+            {"result": [{"bids": [{"price": 69.9, "quantity": 210000, "orders": 3}], "asks": [{"price": 69.95, "quantity": 500, "orders": 1}]}]},
+            {"result": [{"depth": {"buy": [{"price": "69.90", "qty": "210000"}], "sell": [{"price": "69.95", "qty": "500"}]}}]},
+            {"result": {"marketDepth": [{"price": 69.9, "quantity": 210000, "orders": 3, "transactionType": "BUY"},
+                                        {"price": 69.95, "quantity": 500, "orders": 1, "transactionType": "SELL"}]}},
+            {"result": [{"bidDepth": [{"bidPrice": 69.9, "bidQuantity": 210000}], "askDepth": [{"askPrice": 69.95, "askQuantity": 500}]}]},
+        ]
+        for body in shapes:
+            b, a = sd.find_depth(body)
+            self.assertEqual(b[0][:2], [69.9, 210000], body)
+            self.assertEqual(a[0][:2], [69.95, 500], body)
+
+    def test_real_quote_has_no_levels(self):
+        import svie_data as sd
+        q = {"status": "Ok", "result": [{"ltp": 69.91, "tradedVolume": 1381827, "close": 68.1, "bestBidPrice": 69.92,
+                                         "bestBidQuantity": 105, "bestAskPrice": 69.97, "bestAskQuantity": 2081,
+                                         "totalBidQuantity": 3145666, "totalAskQuantity": 593847}]}
+        s = sd.parse_quote(q)
+        self.assertEqual((s["ltp"], s["volume"], s["best_bid"], s["total_buy_qty"]), (69.91, 1381827, 69.92, 3145666))
+        self.assertEqual(sd.find_depth(q), ([], []))
+
+    def test_bot_uses_depth_body_and_prev_close_from_quote(self):
+        db.init_db()
+        sb.ensure_schema()
+        clk = Clock()
+        bot = sb.SwingBot(now_fn=clk)
+        bot.warmup(history_fn=lambda d0, d1: [])
+        q = {"status": "Ok", "result": [{"ltp": 69.91, "tradedVolume": 1000, "close": 68.1, "bestBidPrice": 69.92,
+                                         "bestAskPrice": 69.97}]}
+        d = {"result": [{"bids": [{"price": 69.9, "quantity": 210000}], "asks": [{"price": 69.95, "quantity": 500}]}]}
+        bot.on_quote(q, d)
+        hb = sb.get_state("heartbeat")
+        self.assertEqual(hb["depth_levels"], 2)
+        self.assertEqual(bot.prev_close, 68.1)
+        self.assertEqual(hb["walls"]["BID"][0]["price"], 69.9)

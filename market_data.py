@@ -67,6 +67,15 @@ def market_quote(instrument_id, exchange="NSEEQ"):
     return _post("/v1/marketdata/marketquotes", payload)
 
 
+def market_depth(instrument_id, exchange="NSEEQ"):
+    """Top-of-book depth (bid/ask levels). Same payload shape as marketquotes."""
+    payload = [{
+        "exchange": exchange,
+        "instrumentId": str(instrument_id),
+    }]
+    return _post("/v1/marketdata/marketdepth", payload)
+
+
 def historical_candles(
     instrument_id,
     *,

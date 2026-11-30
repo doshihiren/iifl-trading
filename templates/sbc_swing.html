@@ -125,7 +125,8 @@ function render() {
     `<span class="pill">LTP <b>${h.ltp ?? '–'}</b></span><span class="pill">Bid ${h.bid ?? '–'} / Ask ${h.ask ?? '–'}</span>` +
     `<span class="pill">RSI14 (1m) <b>${h.rsi != null ? h.rsi.toFixed(1) : 'warming up'}</b></span>` +
     `<span class="pill">Yesterday ${h.prev_close ?? '–'}</span>` +
-    (h.depth_levels === 0 ? '<span class="pill bad">IIFL quote has NO depth levels – walls cannot be seen</span>' : `<span class="pill">Depth levels ${h.depth_levels ?? '–'}</span>`) +
+    (h.depth_levels === 0 ? '<span class="pill bad">No order-book levels from IIFL – walls cannot be seen</span>' : `<span class="pill">Depth levels ${h.depth_levels ?? '–'}</span>`) +
+    (h.total_bid_qty ? `<span class="pill">Total bid ${n(h.total_bid_qty)} / ask ${n(h.total_ask_qty)}</span>` : '') +
     (h.block ? `<span class="pill warn">Last buy signal skipped: ${esc(h.block)}</span>` : '');
   $('pauseBtn').className = S.paused ? 'go' : 'stop';
   $('pauseBtn').textContent = S.paused ? '▶ Allow new buys' : '⏸ Pause new buys';

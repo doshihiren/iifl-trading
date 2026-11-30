@@ -227,7 +227,8 @@ class SwingBot:
         fetch = history_fn or (lambda d0, d1: candles.iifl_fetch(p["instrument_id"], p["exchange"], d0, d1))
         rows = []
         try:
-            rows = fetch(today - timedelta(days=6), today)
+            # up to YESTERDAY: IIFL's toDate is exclusive and a future date returns nothing
+            rows = fetch(today - timedelta(days=7), today - timedelta(days=1))
         except Exception as e:  # noqa: BLE001
             event("WARN", f"warm-up candles failed: {e} – RSI starts after 15 minutes")
         prior = [r for r in rows if r["ts"][:10] < today.isoformat()]
@@ -238,7 +239,7 @@ class SwingBot:
         event("START", f"{MODE} mode · warm-up {len(rows)} candles · yesterday close {self.prev_close}")
 
     # ---- one quote
-    def on_quote(self, body):
+    def on_quote(self, body, depth_body=None):
         import svie_data
         p = params()
         now = self.now_fn()
@@ -249,8 +250,16 @@ class SwingBot:
             return
         bids = json.loads(q["bids_json"])
         asks = json.loads(q["asks_json"])
-        best_bid = q["best_bid"] or (bids[0][0] if bids else None)
-        best_ask = q["best_ask"] or (asks[0][0] if asks else None)
+        if depth_body is not None:
+            db_, da_ = svie_data.find_depth(depth_body)
+            if db_ or da_:
+                bids, asks = db_, da_
+        if not self.prev_close:                      # quote's "close" = yesterday's close
+            item = (body.get("result") or [{}])[0] if isinstance(body.get("result"), list) else {}
+            if item.get("close"):
+                self.prev_close = float(item["close"])
+        best_bid = (bids[0][0] if bids else None) or q["best_bid"]
+        best_ask = (asks[0][0] if asks else None) or q["best_ask"]
         self.cum_vol = q["volume"]
         self.minutes.update(now, ltp, q["volume"])
         self.last_quote = now
@@ -265,7 +274,8 @@ class SwingBot:
                 "walls": {s: [{"price": k, "qty": v["qty"], "age": int((now - v["first"]).total_seconds()),
                                "traded": self._traded_since(v["vol0"])}
                               for k, v in self.walls[s].items()] for s in self.walls},
-                "depth_levels": len(bids) + len(asks), "block": None}
+                "depth_levels": len(bids) + len(asks), "block": None,
+                "total_bid_qty": q["total_buy_qty"], "total_ask_qty": q["total_sell_qty"]}
 
         if sell_wall:
             self._book_on_sell_wall(ts, best_ask or ltp, p)
@@ -416,6 +426,7 @@ def run():
     print(f"SBC swing bot started in {MODE} mode – it never sends orders to IIFL.")
     in_session = False
     fails = 0
+    depth_ok, depth_fails = True, 0
     while True:
         p = params()
         now = datetime.now(IST)
@@ -437,7 +448,17 @@ def run():
                 event("SESSION", "IIFL session expired – log in on the dashboard. No new orders until then.")
                 time.sleep(60)
                 continue
-            bot.on_quote(body)
+            depth = None
+            if depth_ok:
+                try:
+                    _, depth = market_data.market_depth(p["instrument_id"], exchange=p["exchange"])
+                    depth_fails = 0
+                except Exception as e:  # noqa: BLE001
+                    depth_fails += 1
+                    if depth_fails >= 5:
+                        depth_ok = False
+                        event("ERROR", f"marketdepth failing ({str(e)[:150]}) – stopped asking; walls need depth")
+            bot.on_quote(body, depth)
             fails = 0
         except Exception as e:  # noqa: BLE001
             fails += 1
