@@ -1246,6 +1246,10 @@ app.register_blueprint(camarilla_page.bp)
 import svie_page  # noqa: E402
 app.register_blueprint(svie_page.bp)
 
+# ---- SBC Swing Bot (PAPER – live data, simulated orders) ----
+import swing_bot_page  # noqa: E402
+app.register_blueprint(swing_bot_page.bp)
+
 
 if __name__ == "__main__":
 

@@ -1,0 +1,15 @@
+[Unit]
+Description=SBC Swing Bot (PAPER mode - live IIFL data, simulated orders, sends NO orders)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=root
+WorkingDirectory=/root/iifl
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/root/iifl/venv/bin/python /root/iifl/swing_bot.py run
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

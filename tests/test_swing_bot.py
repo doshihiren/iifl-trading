@@ -1,0 +1,159 @@
+"""SBC swing bot (PAPER) – driven with fake IIFL quotes. python -m unittest tests.test_swing_bot"""
+
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+_TMP = tempfile.mkdtemp()
+os.environ.update({"IIFL_ENV_FILE": os.path.join(_TMP, "none.env"), "BOT_DB_FILE": os.path.join(_TMP, "sw.db"),
+                   "BOT_DATA_FILE": os.path.join(_TMP, "bots.json")})
+
+import db  # noqa: E402
+import swing_bot as sb  # noqa: E402
+from swing_bot import IST  # noqa: E402
+
+
+def quote(ltp, vol, bids, asks):
+    return {"status": "Ok", "result": [{"ltp": ltp, "volume": vol,
+                                        "bids": [{"price": p, "quantity": q, "orders": 1} for p, q in bids],
+                                        "asks": [{"price": p, "quantity": q, "orders": 1} for p, q in asks]}]}
+
+
+def history(base=66.0):
+    rows, t = [], datetime(2026, 11, 27, 9, 15)
+    for i in range(300):
+        c = base + (0.05 if i % 2 else -0.05)
+        rows.append({"ts": (t + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M"), "open": c, "high": c, "low": c,
+                     "close": c, "volume": 10000})
+    return rows
+
+
+class Clock:
+    def __init__(self):
+        self.t = datetime(2026, 11, 30, 10, 0, 0, tzinfo=IST)
+
+    def __call__(self):
+        return self.t
+
+    def step(self, s=3):
+        self.t += timedelta(seconds=s)
+
+
+class TestSwingBot(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+        sb.ensure_schema()
+        with db.tx() as c:
+            for t in ("swing_lots", "swing_orders", "swing_events", "swing_state"):
+                c.execute(f"DELETE FROM {t}")
+        self.clk = Clock()
+        self.bot = sb.SwingBot(now_fn=self.clk)
+        self.bot.warmup(history_fn=lambda d0, d1: history())
+        self.vol = 1_000_000
+
+    def feed(self, ltp, bids, asks, traded=3000, n=1):
+        for _ in range(n):
+            self.vol += traded
+            self.bot.on_quote(quote(ltp, self.vol, bids, asks))
+            self.clk.step()
+
+    def events(self, kind):
+        return db.rows("SELECT * FROM swing_events WHERE kind=?", (kind,))
+
+    def test_warmup(self):
+        self.assertEqual(self.bot.prev_close, 66.05)
+        self.assertIsNotNone(self.bot.minutes.rsi())
+
+    def test_buy_wall_buy_fill_target(self):
+        wall = [(66.00, 250_000), (65.95, 5000)]
+        asks = [(66.05, 8000), (66.10, 9000)]
+        self.feed(66.05, wall, asks, n=3)               # 6 s – too young
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders"), 0)
+        self.feed(66.05, wall, asks, n=6)               # > 20 s and > 20k traded -> buy at best bid
+        o = db.rows("SELECT * FROM swing_orders")
+        self.assertEqual(len(o), 1)
+        self.assertEqual((o[0]["side"], o[0]["limit_px"]), ("BUY", 66.00))
+        self.assertIn(o[0]["qty"], (300, 700, 1500))
+        self.feed(66.00, wall, asks)                     # trades at our limit -> filled
+        lots = sb.open_lots()
+        self.assertEqual(len(lots), 1)
+        self.assertAlmostEqual(lots[0]["target"], 66.99)  # +1.5%
+        self.feed(67.00, [(66.95, 1000)], [(67.00, 1000)])
+        self.assertEqual(len(sb.open_lots()), 0)
+        s = sb.summary(67.0)
+        self.assertGreater(s["realized_net"], 0)
+
+    def test_pulled_wall_is_ignored(self):
+        self.feed(66.05, [(66.00, 250_000)], [(66.05, 8000)], traded=100, n=3)
+        self.feed(66.05, [(66.00, 5000)], [(66.05, 8000)], traded=100)
+        self.assertEqual(len(self.events("WALL_PULLED")), 1)
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders"), 0)
+
+    def test_unconfirmed_without_trades(self):
+        self.feed(66.05, [(66.00, 250_000)], [(66.05, 8000)], traded=100, n=12)
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders"), 0)
+
+    def test_pause_blocks_new_buys(self):
+        sb.set_state("paused", True)
+        self.feed(66.05, [(66.00, 250_000)], [(66.05, 8000)], n=10)
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders"), 0)
+        self.assertIn("paused", sb.get_state("heartbeat")["block"])
+
+    def test_floor_blocks(self):
+        sb.set_state("params", {"sw_floor_price": 70.0})
+        self.feed(66.05, [(66.00, 250_000)], [(66.05, 8000)], n=10)
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders"), 0)
+
+    def test_unfilled_limit_cancelled(self):
+        self.feed(66.05, [(66.00, 250_000)], [(66.05, 8000)], n=9)
+        self.feed(66.10, [(66.05, 1000)], [(66.10, 8000)], n=9)    # price runs away, wall gone
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders WHERE status='CANCELLED'"), 1)
+        self.assertEqual(len(sb.open_lots()), 0)
+
+    def test_sell_wall_books_only_profitable_lots(self):
+        now = "2026-11-30 09:30:00"
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at) VALUES('PAPER',1000,1000,64.0,65.0,?)", (now,))
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at) VALUES('PAPER',1000,1000,70.0,71.0,?)", (now,))
+        sb.set_state("params", {"sw_target_pct": 5.0})
+        # lot 1 target 65 already below price → it would sell at target; give it a far target
+        with db.tx() as c:
+            c.execute("UPDATE swing_lots SET target=70 WHERE entry=64.0")
+            c.execute("UPDATE swing_lots SET target=75 WHERE entry=70.0")
+        self.feed(66.0, [(65.95, 5000)], [(66.05, 250_000)], n=9)
+        sells = db.rows("SELECT * FROM swing_orders WHERE side='SELL'")
+        self.assertTrue(sells)
+        lot70 = db.row("SELECT id FROM swing_lots WHERE entry=70.0")["id"]
+        self.assertNotIn(lot70, [o["lot_id"] for o in sells])          # never sell a lot at a loss
+        self.assertEqual(sum(o["qty"] for o in sells), 500)              # half of the in-profit lot
+
+    def test_validate_params(self):
+        with self.assertRaises(ValueError):
+            sb.validate_params({"sw_qty_strong": 5000})
+        with self.assertRaises(ValueError):
+            sb.validate_params({"poll_sec": 0.5})
+        self.assertEqual(sb.validate_params({"sw_floor_price": "61", "junk": 1}), {"sw_floor_price": 61.0})
+
+
+class TestPage(unittest.TestCase):
+    def test_state_pause_params(self):
+        import app as webapp
+        c = webapp.app.test_client()
+        with c.session_transaction() as s:
+            s["dashboard_authenticated"] = True
+        self.assertEqual(c.get("/iifl/sbc-swing").status_code, 200)
+        r = c.get("/iifl/api/sbc-swing/state").get_json()
+        self.assertEqual(r["result"]["mode"], "PAPER")
+        self.assertTrue(c.post("/iifl/api/sbc-swing/pause", json={"paused": True}).get_json()["result"]["paused"])
+        self.assertEqual(c.post("/iifl/api/sbc-swing/params", json={"params": {"sw_qty_base": 50}}).status_code, 400)
+        self.assertEqual(c.post("/iifl/api/sbc-swing/params", json={"params": {"sw_floor_price": 61}}).get_json()["result"]["sw_floor_price"], 61.0)
+        self.assertEqual(c.post("/iifl/api/sbc-swing/reset", json={}).status_code, 400)
+        self.assertEqual(webapp.app.test_client().get("/iifl/api/sbc-swing/state").status_code, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

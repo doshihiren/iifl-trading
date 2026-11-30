@@ -6,7 +6,7 @@
   <title>SVIE Backtest</title>
   <style>
     :root{--bg:#0b1020;--panel:#121a2e;--text:#eef3ff;--muted:#91a0bd;--line:#263450;--blue:#6ea8fe;
-      --sA:#9aa7c0;--sB:#3987e5;--sC:#e08a2b;--good:#32d583;--bad:#ff6b6b}
+      --sA:#9aa7c0;--sB:#3987e5;--sC:#e08a2b;--sD:#1fbf7f;--good:#32d583;--bad:#ff6b6b}
     *{box-sizing:border-box} body{margin:0;background:linear-gradient(135deg,#08101f,#0f1730);font-family:Inter,system-ui,Arial,sans-serif;color:var(--text)}
     .wrap{max-width:1440px;margin:auto;padding:24px 18px 60px}
     .top{display:flex;gap:16px;align-items:center;justify-content:space-between;margin-bottom:18px;flex-wrap:wrap}
@@ -134,8 +134,8 @@
 </div>
 
 <script>
-const C = {A: 'var(--sA)', B: 'var(--sB)', C: 'var(--sC)'};
-const HEX = {A: '#9aa7c0', B: '#3987e5', C: '#e08a2b'};
+const C = {A: 'var(--sA)', B: 'var(--sB)', C: 'var(--sC)', D: 'var(--sD)'};
+const HEX = {A: '#9aa7c0', B: '#3987e5', C: '#e08a2b', D: '#1fbf7f'};
 const GROUPS = [
   {t: 'Capital & execution', c: '#6ea8fe', d: 'Same for all three strategies.', f: [
     ['capital', 'Start capital ₹'], ['base_order', 'Base order ₹'], ['intraday_cap', 'Intraday limit ₹ (B, C)'],
@@ -157,8 +157,16 @@ const GROUPS = [
   {t: 'C · Positional accumulation', c: '#c98500', d: 'Buys only on weakness + stabilisation + weakening selling + absorption. Never averages down automatically.', f: [
     ['pos_tranche', 'Tranche ₹'], ['pos_weak_pct', 'Below N-day high by %'], ['pos_lookback_days', 'N-day high lookback'],
     ['pos_window', 'Stabilisation window (min)'], ['pos_min_gap_days', 'Min days between tranches'], ['pos_target', 'Sell target ₹ (hypothesis)']]},
+  {t: 'D · Your Swing Rules', c: '#1fbf7f', d: 'Delivery lots held for days, limit orders only, no stop-loss. Backtest uses a candle proxy for the 2 L wall (heavy minute + mostly buying / selling); the live bot uses the real order book.', f: [
+    ['sw_qty_strong', 'Qty: wall + RSI rising + high vol'], ['sw_qty_mid', 'Qty: wall + one of them'], ['sw_qty_base', 'Qty: wall only'],
+    ['sw_target_pct', 'Target % per lot'], ['sw_quick_target_pct', 'Quick target % (RSI high)'], ['sw_rsi_quick', 'RSI14 above → quick target'],
+    ['sw_rsi_no_buy', 'No buy if RSI14 above'], ['sw_floor_price', 'Floor price ₹ (no buys below)'], ['sw_underwater_cap', 'Underwater cap ₹'],
+    ['sw_rebuy_gap_pct', 'Lower re-buy gap %'], ['sw_day_fall_pct', 'Pause buys after day fall %'], ['sw_sell_wall_frac', 'Sell wall: book fraction'],
+    ['sw_min_profit_pct', 'In-profit threshold %'], ['sw_vol_high_x', 'High volume = x avg'], ['sw_proxy_rvol', 'Backtest wall proxy: rvol ≥'],
+    ['sw_proxy_buy_ratio', 'Backtest wall proxy: buy % ≥'], ['sw_wall_qty', 'Live: wall qty (shares)'], ['sw_wall_hold_sec', 'Live: wall must stay (s)'],
+    ['sw_wall_confirm_qty', 'Live: traded since wall ≥']]},
 ];
-let DEF = {}, RES = null, TAB = 'C';
+let DEF = {}, RES = null, TAB = 'D';
 const $ = id => document.getElementById(id);
 const rs = v => (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN');
 const cls = v => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
@@ -292,6 +300,7 @@ function render() {
     (inv.length ? inv.map(x => `<tr><td>${x.s}</td><td>${x.sleeve}</td><td class="num">${x.qty.toLocaleString('en-IN')}</td><td class="num">₹${x.avg_buy}</td><td>${x.since}</td><td class="num ${cls(x.mtm)}">${rs(x.mtm)}</td></tr>`).join('')
       : '<tr><td colspan="6" class="meta">No holdings at the end</td></tr>');
   const ev = keys.flatMap(k => S[k].events.map(e => `<li><b>${S[k].name}</b> · ${esc(e)}</li>`));
+  if (S.D && S.D.metrics.buy_blocked) ev.unshift(...Object.entries(S.D.metrics.buy_blocked).map(([r, n]) => `<li><b>${S.D.name}</b> · buy signal skipped ${n.toLocaleString('en-IN')}× – ${esc(r)}</li>`));
   $('events').innerHTML = ev.length ? ev.slice(0, 120).join('') : '<li>No risk limits were hit.</li>';
 }
 

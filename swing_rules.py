@@ -1,0 +1,106 @@
+"""SBC Swing Bot – the user's rules (rule sheet v1), shared by the backtest
+(svie_backtest strategy D) and the live/paper bot (swing_bot.py).
+
+Pure functions, no I/O, so both sides make exactly the same decisions.
+
+Rule sheet v1 (agreed 28-29 Nov 2026):
+  * ₹20 L fund, DELIVERY product, lots held for days. No stop-loss – a lot below
+    its buy price is held until its own target.
+  * Up to sw_underwater_cap (₹10 L = 50%) may sit in lots below their buy price;
+    at that point: no new buys, only sells.
+  * Signal: a SINGLE bid (ask) level with >= sw_wall_qty shares (2 L), present
+    >= sw_wall_hold_sec, confirmed by real trades (>= sw_wall_confirm_qty traded
+    since it appeared, price not breaking through it). A wall that disappears
+    without trades is ignored.
+  * Buy with LIMIT orders at best bid, 100–1500 shares by strength:
+        wall + RSI14(1m) rising + high volume -> sw_qty_strong (1500)
+        wall + one of the two                -> sw_qty_mid    (700)
+        wall only                            -> sw_qty_base   (300)
+  * No buy when RSI14(1m) > sw_rsi_no_buy (75), below sw_floor_price (60),
+    after a sw_day_fall_pct (4%) fall from yesterday's close, or within
+    sw_rebuy_gap_pct (1%) BELOW the last buy (rising prices may add).
+  * Each lot gets a LIMIT sell target: +sw_target_pct (1.5%), or
+    +sw_quick_target_pct (1%) when RSI14 > sw_rsi_quick (70) at the buy.
+  * Sell wall: sell sw_sell_wall_frac (50%) of the IN-PROFIT lots at best ask.
+"""
+
+DEFAULTS = {
+    "sw_underwater_cap": 1_000_000.0,
+    "sw_floor_price": 60.0,
+    "sw_wall_qty": 200_000,
+    "sw_wall_hold_sec": 20,
+    "sw_wall_confirm_qty": 20_000,
+    "sw_qty_strong": 1500,
+    "sw_qty_mid": 700,
+    "sw_qty_base": 300,
+    "sw_vol_high_x": 2.5,          # "high volume" = last minute >= x * recent average
+    "sw_rsi_no_buy": 75.0,
+    "sw_rsi_quick": 70.0,
+    "sw_target_pct": 1.5,
+    "sw_quick_target_pct": 1.0,
+    "sw_rebuy_gap_pct": 1.0,
+    "sw_day_fall_pct": 4.0,
+    "sw_sell_wall_frac": 0.5,
+    "sw_min_profit_pct": 0.4,      # a lot counts as "in profit" above this (covers charges)
+    "sw_orders_per_min": 3,
+    "sw_limit_life_sec": 20,
+}
+
+
+def order_qty(p, rsi_rising, vol_high):
+    n = int(bool(rsi_rising)) + int(bool(vol_high))
+    return int(p["sw_qty_strong"] if n == 2 else p["sw_qty_mid"] if n == 1 else p["sw_qty_base"])
+
+
+def target_price(p, entry, rsi, tick=0.01):
+    import math
+    pct = p["sw_quick_target_pct"] if (rsi is not None and rsi > p["sw_rsi_quick"]) else p["sw_target_pct"]
+    return math.ceil(round(entry * (1 + pct / 100) / tick, 6)) * tick
+
+
+def underwater_value(lots, price):
+    """₹ cost of the lots currently below their buy price. lots: [(qty, entry), ...]"""
+    return sum(q * e for q, e in lots if price < e)
+
+
+def buy_block_reason(p, *, price, rsi, prev_close, lots, last_buy, cash, capital, qty, killed=False):
+    """None if a buy of `qty` at `price` is allowed, else a short reason."""
+    if killed:
+        return "kill switch / paused"
+    if price < p["sw_floor_price"]:
+        return f"price below floor ₹{p['sw_floor_price']}"
+    if rsi is not None and rsi > p["sw_rsi_no_buy"]:
+        return f"RSI {rsi:.0f} > {p['sw_rsi_no_buy']:.0f}"
+    if prev_close and price <= prev_close * (1 - p["sw_day_fall_pct"] / 100):
+        return f"down {p['sw_day_fall_pct']}%+ from yesterday"
+    if underwater_value(lots, price) >= p["sw_underwater_cap"]:
+        return "underwater cap reached"
+    if last_buy and last_buy * (1 - p["sw_rebuy_gap_pct"] / 100) < price < last_buy:
+        return f"within {p['sw_rebuy_gap_pct']}% below last buy"
+    invested = sum(q * e for q, e in lots)
+    if invested + qty * price > capital:
+        return "capital fully used"
+    if qty * price * 1.003 > cash:
+        return "not enough cash"
+    return None
+
+
+def lots_to_book_on_sell_wall(p, lots, price):
+    """Which in-profit lots to sell when a sell wall shows. lots: [(id, qty, entry)]
+    Returns [(id, qty)] covering ~sw_sell_wall_frac of the in-profit quantity,
+    most profitable first."""
+    good = sorted([l for l in lots if price >= l[2] * (1 + p["sw_min_profit_pct"] / 100)], key=lambda l: l[2])
+    want = int(sum(l[1] for l in good) * p["sw_sell_wall_frac"])
+    out = []
+    for lid, q, _ in good:
+        if want <= 0:
+            break
+        take = min(q, want)
+        out.append((lid, take))
+        want -= take
+    return out
+
+
+def find_walls(levels, min_qty):
+    """levels: [[price, qty, orders], ...] -> [(price, qty)] single levels with qty >= min_qty."""
+    return [(lv[0], lv[1]) for lv in levels or [] if lv and lv[0] and lv[1] and lv[1] >= min_qty]

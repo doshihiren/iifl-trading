@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SBC Swing Bot</title>
+  <style>
+    :root{--text:#eef3ff;--muted:#91a0bd;--line:#263450;--blue:#6ea8fe;--good:#32d583;--bad:#ff6b6b;--warn:#ffd98a}
+    *{box-sizing:border-box} body{margin:0;background:linear-gradient(135deg,#08101f,#0f1730);font-family:Inter,system-ui,Arial,sans-serif;color:var(--text)}
+    .wrap{max-width:1440px;margin:auto;padding:22px 18px 60px}
+    .top{display:flex;gap:16px;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap}
+    h1{font-size:25px;margin:0 0 4px}.sub{color:var(--muted);margin:0;font-size:14px}
+    .nav{display:flex;gap:14px;flex-wrap:wrap}.nav a{color:var(--blue);text-decoration:none;font-weight:700;font-size:14px}
+    .card{background:rgba(18,26,46,.95);border:1px solid var(--line);border-radius:18px;padding:16px 18px;margin-bottom:14px}
+    h2{font-size:16px;margin:0 0 12px}
+    .badge{display:inline-block;font-size:12px;font-weight:800;padding:4px 10px;border-radius:999px;margin-left:8px;vertical-align:middle}
+    .paper{background:#24365e;color:#cfe0ff}.live{background:#5b1d1d;color:#ffd3d3}
+    .bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+    .pill{background:#0d1528;border:1px solid var(--line);border-radius:999px;padding:7px 12px;font-size:13px}
+    .ok{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}.meta{color:var(--muted);font-size:12px}
+    .pos{color:var(--good)}.neg{color:var(--bad)}
+    .kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+    .kv div{background:#0d1528;border:1px solid var(--line);border-radius:12px;padding:10px 12px}.kv b{display:block;font-size:18px;margin-top:2px}.kv span{color:var(--muted);font-size:11px}
+    .two{display:grid;grid-template-columns:minmax(320px,440px) 1fr;gap:14px}@media(max-width:900px){.two{grid-template-columns:1fr}}
+    table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+    th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+    th{color:var(--muted);font-weight:600;position:sticky;top:0;background:#121a2e}
+    td.num,th.num{text-align:right}.scroll{overflow:auto;max-height:380px}
+    tr.wall td{background:rgba(255,217,138,.12);font-weight:700}
+    .book td.b{color:var(--good)}.book td.a{color:var(--bad)}
+    button{border:0;border-radius:10px;padding:9px 15px;font-weight:800;cursor:pointer;font-size:13px}
+    .stop{background:var(--bad);color:#2a0606}.go{background:var(--good);color:#052718}.secondary{background:#202d49;color:var(--text)}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+    .f{display:flex;flex-direction:column;gap:5px}.f label{font-size:11px;color:var(--muted)}
+    input{width:100%;background:#0d1528;color:var(--text);border:1px solid #30405f;border-radius:10px;padding:8px 10px;font-size:13px}
+    .tabs button{background:transparent;color:var(--muted);padding:6px 10px}.tabs button.on{background:#24365e;color:#fff}
+    .note{font-size:12px;color:#cfe0ff;background:#0c1426;border:1px solid var(--line);padding:10px 12px;border-radius:10px;line-height:1.6}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div><h1>📈 SBC Swing Bot <span class="badge paper" id="mode">PAPER</span></h1>
+      <p class="sub">Your rules: 2 L order-book walls → limit buys 100–1500 · each lot sells at +1–1.5% · no stop-loss · ₹10 L underwater cap</p></div>
+    <div class="nav"><a href="/iifl/svie">📦 SVIE Backtest</a><a href="/iifl/reports">📊 Reports</a><a href="/iifl/">← Dashboard</a></div>
+  </div>
+
+  <div class="card">
+    <div class="bar" id="status"></div>
+    <div class="bar" style="margin-top:12px">
+      <button id="pauseBtn" onclick="togglePause()">…</button>
+      <span class="meta" id="pauseNote"></span>
+    </div>
+  </div>
+
+  <div class="card"><div class="kv" id="kpi"></div></div>
+
+  <div class="two">
+    <div class="card">
+      <h2>Order book (top 5) <span class="meta">· rows with ≥ wall qty highlighted</span></h2>
+      <table class="book" id="book"></table>
+      <h2 style="margin-top:14px">Walls being watched</h2>
+      <table id="walls"></table>
+    </div>
+    <div class="card">
+      <h2>Open lots <span class="meta" id="lotsNote"></span></h2>
+      <div class="scroll"><table id="lots"></table></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="tabs" style="margin-bottom:10px"><button class="on" data-t="events">Log</button><button data-t="orders">Orders</button><button data-t="closed">Closed lots</button></div>
+    <div class="scroll" style="max-height:440px"><table id="tab"></table></div>
+  </div>
+
+  <div class="card">
+    <h2>Settings <span class="meta">· the bot reads these every few seconds</span></h2>
+    <div class="grid" id="settings"></div>
+    <div class="bar" style="margin-top:12px">
+      <button class="go" onclick="saveSettings()">Save settings</button>
+      <button class="secondary" onclick="resetSettings()">Back to defaults</button>
+      <span class="meta" id="setMsg"></span>
+    </div>
+    <div class="note" style="margin-top:12px"><b>Paper mode:</b> signals come from the real IIFL order book, but orders are simulated – nothing is sent to IIFL.
+      A paper buy fills when the price trades at or below your limit; a paper sell when it trades at or above. Real fills can be slower or partial.</div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const rs = v => v == null ? '–' : (v < 0 ? '-₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN');
+const cls = v => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const n = v => v == null ? '–' : Number(v).toLocaleString('en-IN');
+const LABELS = {
+  capital: 'Capital ₹', sw_underwater_cap: 'Underwater cap ₹', sw_floor_price: 'Floor price ₹ (no buys below)',
+  sw_wall_qty: 'Wall = single level ≥ qty', sw_wall_hold_sec: 'Wall must stay (s)', sw_wall_confirm_qty: 'Traded since wall ≥ (shares)',
+  sw_qty_strong: 'Qty: wall + RSI rising + high vol', sw_qty_mid: 'Qty: wall + one', sw_qty_base: 'Qty: wall only',
+  sw_vol_high_x: 'High volume = x avg (1m)', sw_rsi_no_buy: 'No buy if RSI14 above', sw_rsi_quick: 'RSI14 above → quick target',
+  sw_target_pct: 'Target % per lot', sw_quick_target_pct: 'Quick target %', sw_rebuy_gap_pct: 'Lower re-buy gap %',
+  sw_day_fall_pct: 'Pause buys after day fall %', sw_sell_wall_frac: 'Sell wall: book fraction', sw_min_profit_pct: 'In-profit threshold %',
+  sw_orders_per_min: 'Max orders / min per wall', sw_limit_life_sec: 'Cancel unfilled limit after (s)', brokerage_per_order: 'Brokerage ₹ / order',
+  poll_sec: 'Poll IIFL every (s)', last_buy_time: 'No buys after (HH:MM)'};
+let S = null, TAB = 'events', built = false;
+
+async function api(url, body) {
+  const r = await fetch(url, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {});
+  const j = await r.json().catch(() => ({status: 'error', message: 'HTTP ' + r.status}));
+  if (j.status !== 'Ok') throw new Error(j.message);
+  return j.result;
+}
+
+async function refresh() {
+  try { S = await api('/iifl/api/sbc-swing/state'); render(); }
+  catch (e) { $('status').innerHTML = `<span class="pill bad">${esc(e.message)}</span>`; }
+}
+
+function render() {
+  const h = S.heartbeat || {}, s = S.summary, p = S.params;
+  $('mode').textContent = S.mode; $('mode').className = 'badge ' + (S.mode === 'LIVE' ? 'live' : 'paper');
+  const fresh = S.quote_age_sec != null && S.quote_age_sec < 20;
+  const market = h.market === 'closed' ? '<span class="pill">Market closed</span>' : '';
+  $('status').innerHTML = market +
+    `<span class="pill ${fresh ? 'ok' : 'bad'}">● ${fresh ? 'Live data' : 'No fresh quote'}${S.quote_age_sec != null ? ' · ' + S.quote_age_sec + 's ago' : ''}</span>` +
+    `<span class="pill">LTP <b>${h.ltp ?? '–'}</b></span><span class="pill">Bid ${h.bid ?? '–'} / Ask ${h.ask ?? '–'}</span>` +
+    `<span class="pill">RSI14 (1m) <b>${h.rsi != null ? h.rsi.toFixed(1) : 'warming up'}</b></span>` +
+    `<span class="pill">Yesterday ${h.prev_close ?? '–'}</span>` +
+    (h.depth_levels === 0 ? '<span class="pill bad">IIFL quote has NO depth levels – walls cannot be seen</span>' : `<span class="pill">Depth levels ${h.depth_levels ?? '–'}</span>`) +
+    (h.block ? `<span class="pill warn">Last buy signal skipped: ${esc(h.block)}</span>` : '');
+  $('pauseBtn').className = S.paused ? 'go' : 'stop';
+  $('pauseBtn').textContent = S.paused ? '▶ Allow new buys' : '⏸ Pause new buys';
+  $('pauseNote').textContent = S.paused ? 'Paused – targets still sell, no new buys.' : 'Running – new buys allowed when rules agree.';
+  const uwPct = s.underwater != null ? (s.underwater / s.underwater_cap * 100) : 0;
+  $('kpi').innerHTML = `<div><span>Invested (open lots)</span><b>${rs(s.invested)}</b><span>of ${rs(s.capital)}</span></div>
+    <div><span>Cash left</span><b>${rs(s.cash)}</b></div>
+    <div><span>Realised profit (net)</span><b class="${cls(s.realized_net)}">${rs(s.realized_net)}</b><span>charges ${rs(s.charges)}</span></div>
+    <div><span>Unrealised (open lots)</span><b class="${cls(s.unrealized)}">${rs(s.unrealized)}</b></div>
+    <div><span>Underwater lots</span><b class="${uwPct > 80 ? 'neg' : ''}">${rs(s.underwater)}</b><span>cap ${rs(s.underwater_cap)} · ${uwPct.toFixed(0)}%</span></div>
+    <div><span>Open lots / shares</span><b>${s.open_lots} / ${n(s.open_qty)}</b><span>${s.closed_lots} closed</span></div>`;
+  // order book
+  const W = p.sw_wall_qty, bids = h.bids || [], asks = h.asks || [];
+  let rows = '<tr><th class="num">Bid qty</th><th class="num">Bid</th><th class="num">Ask</th><th class="num">Ask qty</th></tr>';
+  for (let i = 0; i < 5; i++) {
+    const b = bids[i] || [], a = asks[i] || [];
+    const wall = (b[1] || 0) >= W || (a[1] || 0) >= W;
+    rows += `<tr class="${wall ? 'wall' : ''}"><td class="num b">${n(b[1])}</td><td class="num b">${b[0] ?? ''}</td><td class="num a">${a[0] ?? ''}</td><td class="num a">${n(a[1])}</td></tr>`;
+  }
+  $('book').innerHTML = rows;
+  const walls = [...((h.walls || {}).BID || []).map(w => ({...w, s: 'BUY'})), ...((h.walls || {}).ASK || []).map(w => ({...w, s: 'SELL'}))];
+  $('walls').innerHTML = '<tr><th>Side</th><th class="num">Price</th><th class="num">Qty</th><th class="num">Age</th><th class="num">Traded since</th></tr>' +
+    (walls.length ? walls.map(w => `<tr><td class="${w.s === 'BUY' ? 'pos' : 'neg'}">${w.s}</td><td class="num">${w.price}</td><td class="num">${n(w.qty)}</td>
+      <td class="num ${w.age >= p.sw_wall_hold_sec ? 'ok' : ''}">${w.age}s</td><td class="num ${w.traded >= p.sw_wall_confirm_qty ? 'ok' : ''}">${n(w.traded)}</td></tr>`).join('')
+      : `<tr><td colspan="5" class="meta">No level with ≥ ${n(W)} shares right now</td></tr>`);
+  // lots
+  $('lotsNote').textContent = S.lots.length ? `· ${S.lots.length} lots, each with its own target` : '';
+  $('lots').innerHTML = '<tr><th>#</th><th>Bought</th><th class="num">Qty</th><th class="num">Buy</th><th class="num">Target</th><th class="num">To target</th><th class="num">MTM</th></tr>' +
+    (S.lots.length ? S.lots.map(l => `<tr><td>${l.id}</td><td>${l.opened_at.slice(5, 16)}</td><td class="num">${n(l.open_qty)}${l.open_qty < l.qty ? ' / ' + n(l.qty) : ''}</td>
+      <td class="num">${l.entry.toFixed(2)}</td><td class="num">${l.target.toFixed(2)}</td><td class="num">${l.to_target_pct ?? '–'}%</td><td class="num ${cls(l.mtm)}">${rs(l.mtm)}</td></tr>`).join('')
+      : '<tr><td colspan="7" class="meta">No open lots</td></tr>');
+  renderTab();
+  if (!built) buildSettings();
+}
+
+function renderTab() {
+  let html = '';
+  if (TAB === 'events') html = '<tr><th>Time</th><th>Kind</th><th>Message</th></tr>' + S.events.map(e => `<tr><td>${e.ts.slice(5)}</td><td>${e.kind}</td><td style="white-space:normal">${esc(e.msg)}</td></tr>`).join('');
+  if (TAB === 'orders') html = '<tr><th>#</th><th>Time</th><th>Side</th><th class="num">Qty</th><th class="num">Limit</th><th>Status</th><th class="num">Fill</th><th>Lot</th></tr>' +
+    S.orders.map(o => `<tr><td>${o.id}</td><td>${o.ts.slice(5)}</td><td class="${o.side === 'BUY' ? 'pos' : 'neg'}">${o.side}</td><td class="num">${n(o.qty)}</td><td class="num">${o.limit_px}</td><td>${o.status}</td><td class="num">${o.fill_px ?? ''}</td><td>${o.lot_id ?? ''}</td></tr>`).join('');
+  if (TAB === 'closed') html = '<tr><th>#</th><th>Bought</th><th>Sold</th><th class="num">Qty</th><th class="num">Buy</th><th class="num">Avg sell</th><th class="num">Net</th></tr>' +
+    S.closed.map(l => { const net = l.sold_value - l.qty * l.entry - l.charges; return `<tr><td>${l.id}</td><td>${l.opened_at.slice(5, 16)}</td><td>${(l.closed_at || '').slice(5, 16)}</td><td class="num">${n(l.qty)}</td><td class="num">${l.entry.toFixed(2)}</td><td class="num">${(l.sold_value / l.qty).toFixed(2)}</td><td class="num ${cls(net)}">${rs(net)}</td></tr>`; }).join('');
+  $('tab').innerHTML = html || '<tr><td class="meta">Nothing yet</td></tr>';
+}
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.tabs button').forEach(x => x.classList.remove('on')); b.classList.add('on'); TAB = b.dataset.t; renderTab();
+});
+
+function buildSettings() {
+  built = true;
+  $('settings').innerHTML = Object.keys(LABELS).map(k => `<div class="f"><label>${LABELS[k]}</label><input data-k="${k}" value="${esc(S.params[k])}"></div>`).join('');
+}
+async function saveSettings() {
+  const params = {}; document.querySelectorAll('#settings [data-k]').forEach(el => { if (String(S.defaults[el.dataset.k]) !== el.value) params[el.dataset.k] = el.value; });
+  try { await api('/iifl/api/sbc-swing/params', {params}); $('setMsg').className = 'ok'; $('setMsg').textContent = 'Saved.'; built = false; refresh(); }
+  catch (e) { $('setMsg').className = 'bad'; $('setMsg').textContent = e.message; }
+}
+async function resetSettings() { try { await api('/iifl/api/sbc-swing/params', {params: {}}); built = false; refresh(); $('setMsg').textContent = 'Defaults restored.'; } catch (e) { $('setMsg').textContent = e.message; } }
+async function togglePause() { await api('/iifl/api/sbc-swing/pause', {paused: !S.paused}); refresh(); }
+
+refresh(); setInterval(refresh, 3000);
+</script>
+</body>
+</html>

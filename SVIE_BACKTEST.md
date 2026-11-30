@@ -82,3 +82,20 @@ fetch candles from IIFL, check coverage, edit every setting, run A/B/C (+ sweep)
 see the comparison, equity curve, exit-reason breakdown, trades, inventory and
 risk events, and download the report/CSVs. It is backtest-only – it never places orders.
 Settings you type are remembered in your browser.
+
+## 6. SBC Swing Bot – your rules (rule sheet v1)
+
+* `swing_rules.py` – the rules (shared by backtest and bot).
+* Backtest: strategy **D · Your Swing Rules** on the SVIE page. Past candles have no
+  order book, so a "wall" is approximated by a heavy minute (rvol ≥ 1.5) that is mostly
+  buying (≥ 60% est.) or selling (≤ 40%).
+* Live **PAPER** bot: `swing_bot.py` + `deploy/sbc-swing.service`, page **📈 SBC Swing Bot**
+  (`/iifl/sbc-swing`). Reads the real IIFL order book every 3 s, finds single levels with
+  ≥ 2 L shares, confirms them (stayed 20 s, 20k shares traded, price held) and places
+  SIMULATED limit orders. It never sends orders to IIFL.
+
+```bash
+cp deploy/sbc-swing.service /etc/systemd/system/ && systemctl daemon-reload
+systemctl enable --now sbc-swing
+journalctl -u sbc-swing -n 30 --no-pager
+```

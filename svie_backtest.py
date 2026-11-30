@@ -49,6 +49,7 @@ import sys
 from collections import deque
 from datetime import date, datetime, timedelta
 
+import swing_rules
 from lab_backtest import leg_charges
 
 DEFAULTS = {
@@ -100,8 +101,14 @@ DEFAULTS = {
     "pos_target": 85.0,              # working hypothesis, not a forecast
 }
 
+DEFAULTS.update(swing_rules.DEFAULTS)
+DEFAULTS.update({
+    "sw_proxy_rvol": 1.5,          # backtest only: candle proxy for a buy/sell wall
+    "sw_proxy_buy_ratio": 60.0,    # est. buy share >= this -> "buy wall"; <= 100-this -> "sell wall"
+})
+
 SIZE_TABLE = ((80, 1.00), (65, 0.75), (50, 0.40))   # score >= x -> fraction of base order
-NAMES = {"A": "Buy & Hold", "B": "RSI + VWAP", "C": "Volume Intelligence"}
+NAMES = {"A": "Buy & Hold", "B": "RSI + VWAP", "C": "Volume Intelligence", "D": "Your Swing Rules"}
 LIMITS_NOTE = ("Buy/sell volume, Volume Delta and Buy Ratio are ESTIMATED from 1-minute candles "
                "(IIFL history has no aggressor side). Market-depth rules (bid/ask imbalance, "
                "cancellations, spoofing-like patterns) are NOT tested – no historical order book.")
@@ -272,7 +279,7 @@ def size_fraction(score):
 class Lot:
     __slots__ = ("id", "sleeve", "product", "qty", "open_qty", "buy_value", "sell_value", "charges",
                  "entry_px", "entry_ts", "entry_i", "exit_ts", "stop", "targets", "trail", "hi",
-                 "reasons", "score")
+                 "reasons", "score", "tgt", "rsi")
 
 
 class Sim:
@@ -301,6 +308,8 @@ class Sim:
         self.unfilled_entries = 0
         self.fills = 0
         self.fill_log = []          # (bar index, side, qty, price) – used by tests
+        self.last_buy_px = None
+        self.blocked_reasons = {}
         self.charged = set()        # orders that already paid brokerage
 
     # ---------------------------------------------------------------- utils
@@ -350,11 +359,14 @@ class Sim:
             lot.entry_ts, lot.entry_i, lot.exit_ts = k["ts"], i, None
             lot.trail, lot.reasons, lot.score = False, [], o.get("score")
             lot.targets = []
+            lot.tgt, lot.rsi = None, o.get("rsi")
             self.lots.append(lot)
             o["lot"] = lot
             if lot.sleeve == "INTRA":
                 self.entries_today += 1
                 self.last_entry_i = i
+            if lot.sleeve == "SWING":
+                self.last_buy_px = px
         lot.qty += qty
         lot.open_qty += qty
         lot.buy_value += value
@@ -380,6 +392,10 @@ class Sim:
                 take = min(sold, t[1])
                 t[1] -= take
                 sold -= take
+        elif lot.sleeve == "SWING":
+            lot.stop = None
+            lot.tgt = swing_rules.target_price(p, lot.entry_px, lot.rsi, p["tick"])
+            lot.targets = [[lot.tgt, lot.open_qty]]
         elif lot.sleeve == "POS":
             lot.stop = None
             lot.targets = [[p["pos_target"], lot.qty - (lot.qty - lot.open_qty)]]
@@ -460,7 +476,21 @@ class Sim:
         slip = p["slippage_pct"] / 100
         for o in list(self.pend_sell):
             lot = o["lot"]
-            if lot not in self.lots or cap <= 0:
+            if lot not in self.lots:
+                continue
+            if o.get("limit"):                       # limit sell (strategy D): fill only if the price reaches it
+                o["life"] -= 1
+                if cap > 0 and k["high"] >= o["limit"]:
+                    got = self._sell(i, lot, min(o["qty"], lot.open_qty, cap), max(o["limit"], k["open"]),
+                                     o["reason"], order=("L", id(o)))
+                    cap -= got
+                    o["qty"] -= got
+                    if lot in self.lots:
+                        lot.targets = [[lot.tgt, lot.open_qty]]
+                if (o["qty"] <= 0 or o["life"] <= 0) and o in self.pend_sell:
+                    self.pend_sell.remove(o)
+                continue
+            if cap <= 0:
                 continue
             q = min(lot.open_qty, cap)
             cap -= self._sell(i, lot, q, self._tick_dn(k["open"] * (1 - slip)), o["reason"])
@@ -474,6 +504,15 @@ class Sim:
                 self.pend_buy.remove(o)
                 continue
             px = self._tick_up(k["open"] * (1 + slip))
+            if o.get("limit"):                       # limit buy (strategy D)
+                o["life"] -= 1
+                if k["low"] <= o["limit"] and cap > 0:
+                    cap -= self._buy_fill(i, o, min(o["limit"], k["open"]), cap)
+                if o["life"] <= 0 or o["value"] < o["limit"]:
+                    if o.get("lot") is None:
+                        self.unfilled_entries += 1
+                    self.pend_buy.remove(o)
+                continue
             if o.get("max_px") and px > o["max_px"]:
                 o["life"] -= 1
             elif cap > 0:
@@ -530,7 +569,7 @@ class Sim:
         self.max_exposure = max(self.max_exposure, exposure)
         self.util_sum += sum(l.open_qty * l.entry_px for l in self.lots) / p["capital"]
         self.util_n += 1
-        if not self.killed and (self.peak - eq >= p["max_drawdown_kill"] or p["capital"] - eq >= p["absolute_loss_limit"]):
+        if self.s != "D" and not self.killed and (self.peak - eq >= p["max_drawdown_kill"] or p["capital"] - eq >= p["absolute_loss_limit"]):
             self.killed = True
             self.pend_buy = []
             self.events.append(f"{k['ts']} KILL SWITCH: drawdown ₹{self.peak - eq:,.0f} – no new entries")
@@ -558,6 +597,9 @@ class Sim:
             if i == self.a and not self.lots and not self.pend_buy:
                 self.pend_buy.append({"sleeve": "BH", "product": "DELIVERY", "value": p["capital"] * 0.995,
                                       "life": 10 ** 9})
+            return
+        if self.s == "D":
+            self.swing_signals(i, hm)
             return
         self.intraday_signals(i, hm, last_of_day)
         if self.s == "C" and not last_of_day:
@@ -628,6 +670,41 @@ class Sim:
             self.pend_buy.append({"sleeve": "INTRA", "product": "INTRADAY", "value": value, "score": score,
                                   "life": p["entry_life_bars"],
                                   "max_px": k["close"] * (1 + p["entry_chase_pct"] / 100)})
+
+    # ---------------------------------------------------------------- strategy D
+    def swing_signals(self, i, hm):
+        """The user's rules (swing_rules.py). Candle proxy for walls: heavy minute
+        (rvol >= sw_proxy_rvol) with est. buy share >= sw_proxy_buy_ratio = buy wall,
+        <= 100 - that = sell wall. Orders are limits at the minute's close."""
+        pr, p = self.pr, self.p
+        if i == 0 or _mins(hm) < 555 + 1:
+            return
+        k = pr.c[i]
+        r, rp = pr.rsi14[i], pr.rsi14[i - 1]
+        heavy = pr.rvol[i] >= p["sw_proxy_rvol"]
+        buy_wall = heavy and pr.buy_ratio[i] >= p["sw_proxy_buy_ratio"]
+        sell_wall = heavy and pr.buy_ratio[i] <= 100 - p["sw_proxy_buy_ratio"]
+        lots = [l for l in self.lots if l.sleeve == "SWING"]
+        if sell_wall and lots:
+            pending = {id(o["lot"]) for o in self.pend_sell}
+            for lid, q in swing_rules.lots_to_book_on_sell_wall(
+                    p, [(l.id, l.open_qty, l.entry_px) for l in lots if id(l) not in pending], k["close"]):
+                lot = next(l for l in lots if l.id == lid)
+                self.pend_sell.append({"lot": lot, "reason": "SELL_WALL", "limit": k["close"], "qty": q, "life": 1})
+        if not buy_wall or hm >= p["last_entry"] or any(o["sleeve"] == "SWING" for o in self.pend_buy):
+            return
+        qty = swing_rules.order_qty(p, r is not None and rp is not None and r > rp, pr.rvol[i] >= p["sw_vol_high_x"])
+        d = pr.day[i]
+        prev = [x for x in pr.days if x < d]
+        why = swing_rules.buy_block_reason(
+            p, price=k["close"], rsi=r, prev_close=pr.day_close[prev[-1]] if prev else None,
+            lots=[(l.open_qty, l.entry_px) for l in lots], last_buy=self.last_buy_px, cash=self.cash,
+            capital=p["capital"], qty=qty)
+        if why:
+            self.blocked_reasons[why] = self.blocked_reasons.get(why, 0) + 1
+            return
+        self.pend_buy.append({"sleeve": "SWING", "product": "DELIVERY", "value": qty * k["close"],
+                              "limit": k["close"], "life": 1, "rsi": r, "score": qty})
 
     # ---------------------------------------------------------------- positional
     def positional_signals(self, i, hm):
@@ -722,7 +799,8 @@ def metrics(sim, pr, p, a, b):
         "avg_hold_min": round(sum(t["hold_min"] for t in closed) / len(closed), 1) if closed else 0.0,
         "capital_utilisation_pct": round(sim.util_sum / max(sim.util_n, 1) * 100, 2),
         "max_exposure": round(sim.max_exposure, 2),
-        "positional_qty_end": sum(x["qty"] for x in inv if x["sleeve"] in ("POS", "BH")),
+        "positional_qty_end": sum(x["qty"] for x in inv if x["sleeve"] in ("POS", "BH", "SWING")),
+        "buy_blocked": dict(sorted(getattr(sim, "blocked_reasons", {}).items(), key=lambda kv: -kv[1])),
         "positional_inventory": inv,
         "fills": sim.fills,
         "unfilled_entries": sim.unfilled_entries,
@@ -744,7 +822,7 @@ def exit_breakdown(trades):
     return sorted(({**g, "net": round(g["net"], 2)} for g in out.values()), key=lambda g: g["net"])
 
 
-def run_all(candles, p, d_from, d_to, strategies="ABC"):
+def run_all(candles, p, d_from, d_to, strategies="ABCD"):
     pr = Prepared(candles, p)
     a, b = index_range(pr, d_from, d_to)
     if b - a < 10:
@@ -826,7 +904,7 @@ def print_table(res):
 
 
 def _svg(res, w=900, h=260):
-    colors = {"A": "#7a7a7a", "B": "#2f6fdf", "C": "#d9822b"}
+    colors = {"A": "#7a7a7a", "B": "#2f6fdf", "C": "#d9822b", "D": "#1aa36f"}
     allv = [v for r in res.values() for _, v in r["equity"]]
     if not allv:
         return ""

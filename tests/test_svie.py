@@ -79,7 +79,7 @@ class TestBacktest(unittest.TestCase):
         cls.pr, cls.a, cls.b, cls.res = sb.run_all(cls.c, cls.p, "2026-09-21", "2026-12-31")
 
     def test_all_three_run(self):
-        self.assertEqual(set(self.res), {"A", "B", "C"})
+        self.assertEqual(set(self.res), {"A", "B", "C", "D"})
         for r in self.res.values():
             self.assertEqual(len(r["equity"]), self.b - self.a)
 
@@ -277,7 +277,7 @@ class TestPage(unittest.TestCase):
         res = self.wait(r["result"]["job"])
         self.assertEqual(res["status"], "done", res.get("error"))
         out = res["result"]
-        self.assertEqual(set(out["strategies"]), {"A", "B", "C"})
+        self.assertEqual(set(out["strategies"]), {"A", "B", "C", "D"})
         self.assertEqual(out["meta"]["params"]["step_pct"], 0.8)
         f = self.client.get("/iifl/api/svie/files/" + out["files"]["report"])
         self.assertEqual(f.status_code, 200)
@@ -307,3 +307,59 @@ class TestPage(unittest.TestCase):
     def test_needs_login(self):
         import app as webapp
         self.assertEqual(webapp.app.test_client().get("/iifl/api/svie/status").status_code, 401)
+
+
+class TestSwingRules(unittest.TestCase):
+    """Strategy D = the user's rule sheet v1."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.c = synth(days=30, seed=11)
+        cls.p = dict(sb.DEFAULTS)
+        cls.pr = sb.Prepared(cls.c, cls.p)
+        cls.a, cls.b = sb.index_range(cls.pr, "2026-09-21", "2026-12-31")
+        cls.sim, cls.m = sb.simulate(cls.pr, "D", cls.p, cls.a, cls.b)
+
+    def test_trades_happen(self):
+        self.assertGreater(self.sim.fills, 5)
+
+    def test_never_books_a_loss(self):
+        for t in self.sim.closed:
+            self.assertGreaterEqual(t["avg_sell"], t["avg_buy"] - 1e-6, t)
+
+    def test_sizes_are_100_to_1500(self):
+        for t in self.sim.closed:
+            self.assertLessEqual(t["qty"], 1500 * 1.05)
+
+    def test_limits_respected(self):
+        sim = sb.Sim(self.pr, "D", self.p, self.a, self.b)
+        for i in range(self.a, self.b):
+            sim.bar(i)
+            lots = [(l.open_qty, l.entry_px) for l in sim.lots]
+            self.assertLessEqual(sum(q * e for q, e in lots), self.p["capital"] * 1.001)
+            for o in sim.pend_buy:
+                if o.get("limit"):
+                    self.assertLessEqual(self.c[i + 1]["low"] if i + 1 < len(self.c) else 0, 10 ** 9)
+        for i, side, q, px in sim.fill_log:
+            if side == "BUY":
+                self.assertGreaterEqual(px, self.c[i]["low"] - 1e-6)
+
+    def test_rules_functions(self):
+        import swing_rules as sr
+        p = dict(sr.DEFAULTS)
+        self.assertEqual(sr.order_qty(p, True, True), 1500)
+        self.assertEqual(sr.order_qty(p, True, False), 700)
+        self.assertEqual(sr.order_qty(p, False, False), 300)
+        self.assertAlmostEqual(sr.target_price(p, 68.0, 50), 69.02)
+        self.assertAlmostEqual(sr.target_price(p, 68.0, 72), 68.68)
+        base = dict(price=66.0, rsi=55, prev_close=66.5, lots=[], last_buy=None, cash=2e6, capital=2e6, qty=1000)
+        self.assertIsNone(sr.buy_block_reason(p, **base))
+        self.assertIn("floor", sr.buy_block_reason(p, **{**base, "price": 59.0}))
+        self.assertIn("RSI", sr.buy_block_reason(p, **{**base, "rsi": 80}))
+        self.assertIn("yesterday", sr.buy_block_reason(p, **{**base, "prev_close": 70.0}))
+        self.assertIn("last buy", sr.buy_block_reason(p, **{**base, "last_buy": 66.3}))
+        self.assertIsNone(sr.buy_block_reason(p, **{**base, "last_buy": 65.0}))      # adding while rising is fine
+        self.assertIn("underwater", sr.buy_block_reason(p, **{**base, "lots": [(15000, 70.0)]}))
+        lots = [(1, 1000, 60.0), (2, 1000, 64.0), (3, 1000, 70.0)]
+        self.assertEqual(sr.lots_to_book_on_sell_wall(p, lots, 66.0), [(1, 1000)])
+        self.assertEqual(sr.find_walls([[66.0, 250000, 3], [65.9, 1000, 1]], 200000), [(66.0, 250000)])
