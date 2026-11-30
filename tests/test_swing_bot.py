@@ -78,7 +78,9 @@ class TestSwingBot(unittest.TestCase):
         self.assertEqual(len(o), 1)
         self.assertEqual((o[0]["side"], o[0]["limit_px"]), ("BUY", 66.00))
         self.assertIn(o[0]["qty"], (300, 700, 1500))
-        self.feed(66.00, wall, asks)                     # trades at our limit -> filled
+        self.feed(66.00, wall, asks)                     # trades AT our limit: 250k queue ahead -> not yet
+        self.assertEqual(len(sb.open_lots()), 0)
+        self.feed(65.99, wall, asks)                     # trades below our limit -> filled
         lots = sb.open_lots()
         self.assertEqual(len(lots), 1)
         self.assertAlmostEqual(lots[0]["target"], 66.99)  # +1.5%
@@ -241,12 +243,17 @@ class TestScalp(unittest.TestCase):
         self.q(66.55, heavy_bid, thin_ask)
         o = db.rows("SELECT * FROM swing_orders")
         self.assertEqual((o[0]["kind"], o[0]["qty"], o[0]["limit_px"]), ("SCALP", 10, 66.50))
-        self.q(66.50, heavy_bid, thin_ask)               # trades at our bid -> filled
+        self.q(66.50, heavy_bid, thin_ask)               # at our bid, 20k queue ahead -> not filled
+        self.assertEqual(len(sb.open_lots()), 0)
+        self.q(66.49, heavy_bid, thin_ask)               # traded below -> filled
         lot = sb.open_lots()[0]
         self.assertEqual(lot["kind"], "SCALP")
         self.assertAlmostEqual(lot["target"], 66.84)      # +0.5% rounded up to the tick
-        self.q(66.84, [(66.80, 100)], [(66.84, 100)])
-        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_lots WHERE kind='SCALP' AND open_qty=0"), 1)
+        closed = "SELECT COUNT(*) FROM swing_lots WHERE kind='SCALP' AND open_qty=0"
+        self.q(66.84, [(66.80, 100)], [(66.84, 100)])     # AT target: queue unknown -> wait
+        self.assertEqual(db.scalar(closed), 0)
+        self.q(66.85, [(66.80, 100)], [(66.85, 100)])     # above target -> sold
+        self.assertGreaterEqual(db.scalar(closed), 1)
         self.assertGreater(sb.summary(66.84)["by_kind"]["SCALP"]["gross"], 0)
 
     def test_one_order_per_second_max_three_open(self):
@@ -266,3 +273,49 @@ class TestScalp(unittest.TestCase):
         sb.set_state("params", {"sc_enabled": 0})
         self.q(66.55, [(66.50, 20000)], [(66.55, 3000)])
         self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders"), 0)
+
+
+class TestRealism(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+        sb.ensure_schema()
+        with db.tx() as c:
+            for t in ("swing_lots", "swing_orders", "swing_events", "swing_state"):
+                c.execute(f"DELETE FROM {t}")
+        self.clk = Clock()
+        self.bot = sb.SwingBot(now_fn=self.clk)
+        h = history()
+        h[-1]["close"] = 66.5
+        self.bot.warmup(history_fn=lambda d0, d1: h)
+
+    def body(self, ltp, vol, tick=None):
+        item = {"ltp": ltp, "tradedVolume": vol, "averageTradedPrice": 65.0, "close": 66.0}
+        if tick:
+            item["tickTimestamp"] = tick
+        return {"status": "Ok", "result": [item]}
+
+    def depth(self):
+        return {"result": [{"bids": [{"price": 66.50, "quantity": 2000}], "asks": [{"price": 66.55, "quantity": 500}]}]}
+
+    def test_queue_cleared_by_volume_fills_at_limit(self):
+        self.bot.on_quote(self.body(66.55, 1_000_000), self.depth())       # scalp order, 2,000 queued ahead
+        self.clk.step()
+        self.bot.on_quote(self.body(66.50, 1_001_000), self.depth())       # 1,000 traded: not enough
+        self.assertEqual(len(sb.open_lots()), 0)
+        self.clk.step()
+        self.bot.on_quote(self.body(66.50, 1_002_100), self.depth())       # 2,100 traded >= 2,000 + 10
+        self.assertEqual(len(sb.open_lots()), 1)
+
+    def test_stale_quote_not_traded(self):
+        old = (self.clk.t - timedelta(minutes=5)).strftime("%d-%b-%Y %H:%M:%S")
+        self.bot.on_quote(self.body(66.55, 1_000_000, tick=old), self.depth())
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders"), 0)
+        self.assertIn("old", sb.get_state("heartbeat")["block"])
+        fresh = self.clk.t.strftime("%d-%b-%Y %H:%M:%S")
+        self.bot.on_quote(self.body(66.55, 1_000_000, tick=fresh), self.depth())
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders"), 1)
+
+    def test_new_day_resets_walls(self):
+        self.bot.walls["BID"][66.0] = {"first": self.clk.t, "qty": 1, "vol0": 0, "confirmed": True, "last_fire": None}
+        self.bot.warmup(history_fn=lambda d0, d1: history())
+        self.assertEqual(self.bot.walls, {"BID": {}, "ASK": {}})

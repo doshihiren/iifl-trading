@@ -49,6 +49,7 @@ BOT_DEFAULTS = {
     "tick": 0.01,
     "poll_sec": 1.0,
     "last_buy_time": "15:20",
+    "max_quote_age_sec": 60,
 }
 
 SCHEMA = """
@@ -234,6 +235,7 @@ class SwingBot:
         self.last_block = None
         self.last_scalp = None
         self.scalp_note = None
+        self._bids, self._asks = [], []
 
     # ---- daily warm-up: recent 1-minute candles for RSI / volume, yesterday's close
     def warmup(self, history_fn=None):
@@ -250,6 +252,8 @@ class SwingBot:
         prior = [r for r in rows if r["ts"][:10] < today.isoformat()]
         self.minutes = Minutes()
         self.minutes.seed(rows)
+        self.walls = {"BID": {}, "ASK": {}}          # nothing carries over from yesterday
+        self.last_scalp, self.last_block, self._scalp_orders = None, None, 0
         self.prev_close = prior[-1]["close"] if prior else None
         self.day = today
         event("START", f"{MODE} mode · warm-up {len(rows)} candles · yesterday close {self.prev_close}")
@@ -276,6 +280,12 @@ class SwingBot:
                 self.prev_close = float(item["close"])
         best_bid = (bids[0][0] if bids else None) or q["best_bid"]
         best_ask = (asks[0][0] if asks else None) or q["best_ask"]
+        self._bids, self._asks = bids, asks
+        stale = self._tick_age(body, now)
+        if stale is not None and stale > p["max_quote_age_sec"]:
+            set_state("heartbeat", {**(get_state("heartbeat") or {}), "ts": ts, "ltp": ltp,
+                                    "block": f"IIFL quote is {int(stale)}s old – not trading on it"})
+            return
         self.cum_vol = q["volume"]
         self.minutes.update(now, ltp, q["volume"])
         self.last_quote = now
@@ -315,6 +325,16 @@ class SwingBot:
         info["block"] = self.last_block
         info["scalp"] = self.scalp_note
         set_state("heartbeat", info)
+
+    @staticmethod
+    def _tick_age(body, now):
+        """Seconds since IIFL's tickTimestamp ('30-Nov-2026 10:15:24'), None if absent."""
+        try:
+            item = (body.get("result") or [{}])[0]
+            t = datetime.strptime(item["tickTimestamp"], "%d-%b-%Y %H:%M:%S").replace(tzinfo=IST)
+            return (now - t).total_seconds()
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+            return None
 
     def _traded_since(self, vol0):
         """Shares traded since a wall appeared. Unknown volume -> 0 (cannot confirm)."""
@@ -371,7 +391,8 @@ class SwingBot:
             return why
         with db.tx() as c:
             c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status, kind) "
-                      "VALUES(?,?,?,?,?,?,?,?)", (MODE, ts, "BUY", qty, best_bid, json.dumps({"rsi": rsi}), "OPEN", "WALL"))
+                      "VALUES(?,?,?,?,?,?,?,?)", (MODE, ts, "BUY", qty, best_bid,
+                                                  json.dumps({"rsi": rsi, **self._queue(best_bid, "BID")}), "OPEN", "WALL"))
         event("ORDER", f"{MODE} WALL BUY {qty} @ {best_bid} (limit at best bid, RSI {rsi and round(rsi)})", ts)
         return None
 
@@ -396,7 +417,8 @@ class SwingBot:
         with db.tx() as c:
             c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status, kind) "
                       "VALUES(?,?,?,?,?,?,?,?)", (MODE, ts, "BUY", int(p["sc_qty"]), best_bid,
-                                                  json.dumps({"rsi": rsi, "kind": "SCALP"}), "OPEN", "SCALP"))
+                                                  json.dumps({"rsi": rsi, "kind": "SCALP", **self._queue(best_bid, "BID")}),
+                                                  "OPEN", "SCALP"))
         self._scalp_orders = getattr(self, "_scalp_orders", 0) + 1
         if self._scalp_orders <= 3 or self._scalp_orders % 50 == 0:   # keep the log readable
             event("ORDER", f"{MODE} SCALP BUY {int(p['sc_qty'])} @ {best_bid} ({detail}) "
@@ -409,19 +431,49 @@ class SwingBot:
         for lot_id, qty in sr.lots_to_book_on_sell_wall(p, lots, best_ask):
             with db.tx() as c:
                 c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status, lot_id) "
-                          "VALUES(?,?,?,?,?,?,?,?)", (MODE, ts, "SELL", qty, best_ask, "SELL_WALL", "OPEN", lot_id))
+                          "VALUES(?,?,?,?,?,?,?,?)", (MODE, ts, "SELL", qty, best_ask,
+                                                      json.dumps({"why": "SELL_WALL", **self._queue(best_ask, "ASK")}),
+                                                      "OPEN", lot_id))
             event("ORDER", f"{MODE} SELL {qty} of lot #{lot_id} @ {best_ask} (sell wall)", ts)
+
+    def _queue(self, price, side):
+        """Shares already waiting at our price when we join (we are behind them)
+        and the day volume at that moment – used to decide paper fills honestly."""
+        levels = self._bids if side == "BID" else self._asks
+        ahead = next((l[1] for l in levels if l and abs(l[0] - price) < 1e-6), 0) or 0
+        return {"queue": int(ahead), "vol0": self.cum_vol}
+
+    def _limit_filled(self, o, ltp, best_bid, best_ask):
+        """A paper limit order fills only when it really would have:
+          BUY : price traded BELOW the limit, the ask came down to it, or – trading
+                exactly at the limit – enough volume printed to clear the queue ahead.
+          SELL: mirror image."""
+        lim, eps = o["limit_px"], 1e-6
+        try:
+            meta = json.loads(o["reason"] or "{}")
+            meta = meta if isinstance(meta, dict) else {}
+        except (TypeError, ValueError):
+            meta = {}
+        cleared = self._traded_since(meta.get("vol0")) >= (meta.get("queue") or 0) + o["qty"]
+        if o["side"] == "BUY":
+            return ltp < lim - eps or (best_ask is not None and best_ask <= lim + eps) or \
+                (abs(ltp - lim) < eps and cleared)
+        return ltp > lim + eps or (best_bid is not None and best_bid >= lim - eps) or \
+            (abs(ltp - lim) < eps and cleared)
 
     def _paper_fills(self, ts, ltp, best_bid, best_ask):
         p = params()
         for o in db.rows("SELECT * FROM swing_orders WHERE status='OPEN' ORDER BY id"):
-            if o["side"] == "BUY" and (ltp <= o["limit_px"] or (best_ask and best_ask <= o["limit_px"])):
+            if not self._limit_filled(o, ltp, best_bid, best_ask):
+                continue
+            if o["side"] == "BUY":
                 self._fill_buy(o, ts, p)
-            elif o["side"] == "SELL" and (ltp >= o["limit_px"] or (best_bid and best_bid >= o["limit_px"])):
+            else:
                 self._fill_sell(o, o["limit_px"], ts, p)
-        # standing targets (limit sells resting at the exchange in live mode)
+        # standing targets (limit sells resting at the exchange in live mode). Queue at the
+        # target is unknown, so only a trade ABOVE it or a bid AT it counts as a fill.
         for l in open_lots():
-            if ltp >= l["target"] or (best_bid and best_bid >= l["target"]):
+            if ltp > l["target"] + 1e-6 or (best_bid and best_bid >= l["target"] - 1e-6):
                 if not db.scalar("SELECT COUNT(*) FROM swing_orders WHERE status='OPEN' AND lot_id=?", (l["id"],)):
                     self._sell_lot(l, l["open_qty"], l["target"], ts, p, "TARGET")
 
@@ -445,7 +497,7 @@ class SwingBot:
     def _fill_sell(self, o, px, ts, p):
         lot = db.row("SELECT * FROM swing_lots WHERE id=?", (o["lot_id"],))
         if lot and lot["open_qty"] > 0 and px >= lot["entry"]:
-            self._sell_lot(lot, min(o["qty"], lot["open_qty"]), px, ts, p, o["reason"])
+            self._sell_lot(lot, min(o["qty"], lot["open_qty"]), px, ts, p, "SELL_WALL")
         with db.tx() as c:
             c.execute("UPDATE swing_orders SET status='FILLED', done_at=?, fill_px=? WHERE id=?", (ts, px, o["id"]))
 
