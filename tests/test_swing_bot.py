@@ -237,7 +237,7 @@ class TestScalp(unittest.TestCase):
         self.bot.on_quote(body, depth)
         self.clk.step(step)
 
-    def test_scalp_buys_10_and_sells_at_half_percent(self):
+    def test_scalp_buys_10_and_sells_at_one_percent(self):
         heavy_bid = [(66.50, 20000), (66.45, 15000)]
         thin_ask = [(66.55, 3000), (66.60, 2000)]
         self.q(66.55, heavy_bid, thin_ask)
@@ -248,11 +248,11 @@ class TestScalp(unittest.TestCase):
         self.q(66.49, heavy_bid, thin_ask)               # traded below -> filled
         lot = sb.open_lots()[0]
         self.assertEqual(lot["kind"], "SCALP")
-        self.assertAlmostEqual(lot["target"], 66.84)      # +0.5% rounded up to the tick
+        self.assertAlmostEqual(lot["target"], 67.17)      # +1% rounded up to the tick
         closed = "SELECT COUNT(*) FROM swing_lots WHERE kind='SCALP' AND open_qty=0"
-        self.q(66.84, [(66.80, 100)], [(66.84, 100)])     # AT target: queue unknown -> wait
+        self.q(67.17, [(67.10, 100)], [(67.17, 100)])     # AT target: queue unknown -> wait
         self.assertEqual(db.scalar(closed), 0)
-        self.q(66.85, [(66.80, 100)], [(66.85, 100)])     # above target -> sold
+        self.q(67.18, [(67.10, 100)], [(67.18, 100)])     # above target -> sold
         self.assertGreaterEqual(db.scalar(closed), 1)
         self.assertGreater(sb.summary(66.84)["by_kind"]["SCALP"]["gross"], 0)
 
@@ -319,3 +319,49 @@ class TestRealism(unittest.TestCase):
         self.bot.walls["BID"][66.0] = {"first": self.clk.t, "qty": 1, "vol0": 0, "confirmed": True, "last_fire": None}
         self.bot.warmup(history_fn=lambda d0, d1: history())
         self.assertEqual(self.bot.walls, {"BID": {}, "ASK": {}})
+
+
+class TestDec2Rules(unittest.TestCase):
+    """2 Dec 2026: scalp target 1%, RSI >= 80 sells in-profit lots, profit without charges."""
+
+    def setUp(self):
+        db.init_db()
+        sb.ensure_schema()
+        with db.tx() as c:
+            for t in ("swing_lots", "swing_orders", "swing_events", "swing_state"):
+                c.execute(f"DELETE FROM {t}")
+        self.clk = Clock()
+        self.bot = sb.SwingBot(now_fn=self.clk)
+        self.bot.warmup(history_fn=lambda d0, d1: history())
+        ts = "2026-11-30 09:30:00"
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, charges, kind) "
+                      "VALUES('PAPER',10,10,66.0,66.66,?,45.0,'SCALP')", (ts,))
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, charges, kind) "
+                      "VALUES('PAPER',10,10,70.0,70.70,?,45.0,'SCALP')", (ts,))
+
+    def test_rsi_80_sells_only_lots_in_profit(self):
+        self.bot.minutes.closes = [60 + i * 0.1 for i in range(60)]          # straight up -> RSI 100
+        body = {"status": "Ok", "result": [{"ltp": 66.4, "tradedVolume": 5000, "averageTradedPrice": 66.0}]}
+        depth = {"result": [{"bids": [{"price": 66.4, "quantity": 500}], "asks": [{"price": 66.45, "quantity": 500}]}]}
+        self.bot.on_quote(body, depth)                                           # order placed at best bid
+        self.clk.step()
+        self.bot.on_quote(body, depth)                                           # bid at our limit -> filled
+        lots = {l["entry"]: l for l in db.rows("SELECT * FROM swing_lots")}
+        self.assertEqual(lots[66.0]["open_qty"], 0)
+        self.assertEqual(lots[66.0]["exit_reason"], "RSI_EXIT")
+        self.assertEqual(lots[70.0]["open_qty"], 10)                             # below cost: kept
+
+    def test_profit_without_charges_by_default(self):
+        with db.tx() as c:
+            c.execute("UPDATE swing_lots SET open_qty=0, sold_value=667.0 WHERE entry=66.0")
+        s = sb.summary(70.0)
+        self.assertEqual(s["realized_net"], 7.0)               # pure price profit
+        self.assertEqual(s["est_charges"], 90.0)
+        self.assertFalse(s["count_charges"])
+        sb.set_state("params", {"count_charges": 1})
+        self.assertEqual(sb.summary(70.0)["realized_net"], -83.0)
+
+    def test_lots_are_not_closed_at_day_end(self):
+        self.bot.end_of_day()
+        self.assertEqual(len(sb.open_lots()), 2)

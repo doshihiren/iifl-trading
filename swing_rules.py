@@ -41,14 +41,15 @@ DEFAULTS = {
     "sw_rebuy_gap_pct": 1.0,
     "sw_day_fall_pct": 4.0,
     "sw_sell_wall_frac": 0.5,
-    "sw_min_profit_pct": 0.4,      # a lot counts as "in profit" above this (covers charges)
+    "sw_min_profit_pct": 0.2,      # a lot counts as "in profit" above this
+    "rsi_exit": 80.0,              # RSI14 (1m) at/above this -> sell every in-profit lot at best bid (0 = off)
     "sw_orders_per_min": 3,
     "sw_limit_life_sec": 20,
     # ---- small scalp signal (added 30 Nov 2026): no 2 L wall needed
     "sc_enabled": 1,               # 1 = on, 0 = off
     "sc_qty": 10,                  # shares per scalp order
     "sc_imbalance_x": 2.0,         # top-5 bid qty >= x * top-5 ask qty
-    "sc_target_pct": 0.5,          # each scalp lot sells at +0.5%
+    "sc_target_pct": 1.0,          # each scalp lot sells at +1% (was 0.5% until 2 Dec 2026)
     "sc_order_gap_sec": 1.0,       # at most one scalp order per this many seconds
     "sc_max_open_orders": 3,       # unfilled scalp buys allowed at once
     "sc_rebuy_gap_pct": 0.2,       # no scalp buy within this % BELOW the last buy

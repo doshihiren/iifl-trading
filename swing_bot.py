@@ -46,6 +46,7 @@ BOT_DEFAULTS = {
     "exchange": "NSEEQ",
     "capital": 2_000_000.0,
     "brokerage_per_order": 20.0,
+    "count_charges": 0,            # 0 = profit shown without charges (user's choice, 2 Dec 2026)
     "tick": 0.01,
     "poll_sec": 1.0,
     "last_buy_time": "15:20",
@@ -80,6 +81,8 @@ def ensure_schema():
         cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
         if "kind" not in cols:
             c.execute(f"ALTER TABLE {table} ADD COLUMN kind TEXT NOT NULL DEFAULT 'WALL'")
+        if table == "swing_lots" and "exit_reason" not in cols:
+            c.execute("ALTER TABLE swing_lots ADD COLUMN exit_reason TEXT")
     c.commit()
 
 
@@ -155,13 +158,15 @@ def summary(price=None):
     for l in db.rows("SELECT * FROM swing_lots"):
         sold_qty = l["qty"] - l["open_qty"]
         realized += l["sold_value"] - sold_qty * l["entry"]
-    charges = sum(l["charges"] for l in db.rows("SELECT charges FROM swing_lots"))
+    est_charges = sum(l["charges"] for l in db.rows("SELECT charges FROM swing_lots"))
+    charges = est_charges if p.get("count_charges") else 0.0
     invested = sum(l["open_qty"] * l["entry"] for l in lots)
     mtm = sum(l["open_qty"] * (price - l["entry"]) for l in lots) if price else 0.0
     return {
         "mode": MODE, "capital": p["capital"], "invested": round(invested, 2),
         "cash": round(p["capital"] - invested + realized - charges, 2),
         "realized_gross": round(realized, 2), "charges": round(charges, 2),
+        "est_charges": round(est_charges, 2), "count_charges": bool(p.get("count_charges")),
         "realized_net": round(realized - charges, 2), "unrealized": round(mtm, 2),
         "underwater": round(sr.underwater_value([(l["open_qty"], l["entry"]) for l in lots], price or 0), 2) if price else None,
         "underwater_cap": p["sw_underwater_cap"], "open_lots": len(lots),
@@ -301,10 +306,13 @@ class SwingBot:
                                "traded": self._traded_since(v["vol0"])}
                               for k, v in self.walls[s].items()] for s in self.walls},
                 "depth_levels": len(bids) + len(asks), "block": None,
-                "total_bid_qty": q["total_buy_qty"], "total_ask_qty": q["total_sell_qty"]}
+                "total_bid_qty": q["total_buy_qty"], "total_ask_qty": q["total_sell_qty"],
+                "market": "open", "session_expired": False}
 
         if sell_wall:
             self._book_on_sell_wall(ts, best_ask or ltp, p)
+        if p.get("rsi_exit") and rsi is not None and rsi >= p["rsi_exit"] and best_bid:
+            self._rsi_exit(ts, best_bid, rsi, p)
         vwap = None
         try:
             item = (body.get("result") or [{}])[0]
@@ -461,6 +469,23 @@ class SwingBot:
         return ltp > lim + eps or (best_bid is not None and best_bid >= lim - eps) or \
             (abs(ltp - lim) < eps and cleared)
 
+    def _rsi_exit(self, ts, best_bid, rsi, p):
+        """RSI14 >= rsi_exit: sell every lot that is in profit at the best bid (a limit
+        order that fills at once). Lots below cost are never sold."""
+        pending = {r["lot_id"] for r in db.rows("SELECT lot_id FROM swing_orders WHERE side='SELL' AND status='OPEN'")}
+        n = 0
+        for l in open_lots():
+            if l["id"] in pending or best_bid < l["entry"] * (1 + p["sw_min_profit_pct"] / 100):
+                continue
+            with db.tx() as c:
+                c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status, lot_id, kind) "
+                          "VALUES(?,?,?,?,?,?,?,?,?)", (MODE, ts, "SELL", l["open_qty"], best_bid,
+                                                        json.dumps({"why": "RSI_EXIT", **self._queue(best_bid, "BID")}),
+                                                        "OPEN", l["id"], l["kind"]))
+            n += 1
+        if n:
+            event("ORDER", f"{MODE} RSI {rsi:.0f} ≥ {p['rsi_exit']:.0f}: selling {n} in-profit lot(s) @ {best_bid}", ts)
+
     def _paper_fills(self, ts, ltp, best_bid, best_ask):
         p = params()
         for o in db.rows("SELECT * FROM swing_orders WHERE status='OPEN' ORDER BY id"):
@@ -497,7 +522,11 @@ class SwingBot:
     def _fill_sell(self, o, px, ts, p):
         lot = db.row("SELECT * FROM swing_lots WHERE id=?", (o["lot_id"],))
         if lot and lot["open_qty"] > 0 and px >= lot["entry"]:
-            self._sell_lot(lot, min(o["qty"], lot["open_qty"]), px, ts, p, "SELL_WALL")
+            try:
+                why = json.loads(o["reason"] or "{}").get("why") or "SELL_WALL"
+            except (TypeError, ValueError, AttributeError):
+                why = "SELL_WALL"
+            self._sell_lot(lot, min(o["qty"], lot["open_qty"]), px, ts, p, why)
         with db.tx() as c:
             c.execute("UPDATE swing_orders SET status='FILLED', done_at=?, fill_px=? WHERE id=?", (ts, px, o["id"]))
 
@@ -507,10 +536,10 @@ class SwingBot:
         ch = leg_charges(qty * px, "SELL", "DELIVERY", p["brokerage_per_order"])
         left = lot["open_qty"] - qty
         with db.tx() as c:
-            c.execute("UPDATE swing_lots SET open_qty=?, sold_value=sold_value+?, charges=charges+?, closed_at=? "
-                      "WHERE id=?", (left, qty * px, ch, ts if left == 0 else None, lot["id"]))
+            c.execute("UPDATE swing_lots SET open_qty=?, sold_value=sold_value+?, charges=charges+?, closed_at=?, "
+                      "exit_reason=? WHERE id=?", (left, qty * px, ch, ts if left == 0 else None, reason, lot["id"]))
         event("FILL", f"{MODE} {lot['kind']} SOLD {qty} of lot #{lot['id']} @ {px:.2f} ({reason}) "
-                      f"profit ₹{qty * (px - lot['entry']):,.0f} before charges", ts)
+                      f"profit ₹{qty * (px - lot['entry']):,.0f}", ts)
 
     def _expire_orders(self, now, ts):
         p = params()
@@ -552,7 +581,7 @@ def run():
                 bot.end_of_day()
                 in_session = False
             set_state("heartbeat", {**(get_state("heartbeat") or {}), "bot_ts": now.strftime("%Y-%m-%d %H:%M:%S"),
-                                    "market": "closed"})
+                                    "market": "closed", "session_expired": False})
             time.sleep(30)
             continue
         if not in_session or bot.day != now.date():
@@ -562,6 +591,8 @@ def run():
             status, body = market_data.market_quote(p["instrument_id"], exchange=p["exchange"])
             if broker.is_session_error(status, body):
                 event("SESSION", "IIFL session expired – log in on the dashboard. No new orders until then.")
+                set_state("heartbeat", {**(get_state("heartbeat") or {}), "market": "open", "session_expired": True,
+                                        "bot_ts": now.strftime("%Y-%m-%d %H:%M:%S")})
                 time.sleep(60)
                 continue
             depth = None

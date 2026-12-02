@@ -41,7 +41,7 @@
 <div class="wrap">
   <div class="top">
     <div><h1>📈 SBC Swing Bot <span class="badge paper" id="mode">PAPER</span></h1>
-      <p class="sub">2 L wall = big buy (300–1500, +1–1.5%) · bid-heavy book + RSI rising + above VWAP = scalp buy (small qty, +0.5%) · limit orders · no stop-loss · ₹10 L underwater cap</p></div>
+      <p class="sub">2 L wall = big buy (300–1500, +1–1.5%) · bid-heavy book + RSI rising + above VWAP = scalp buy (small qty, +1%) · any lot in profit sells when RSI14 ≥ 80 · limit orders · no stop-loss · ₹10 L underwater cap</p></div>
     <div class="nav"><a href="/iifl/svie">📦 SVIE Backtest</a><a href="/iifl/reports">📊 Reports</a><a href="/iifl/">← Dashboard</a></div>
   </div>
 
@@ -100,6 +100,7 @@ const LABELS = {
   sw_target_pct: 'Target % per lot', sw_quick_target_pct: 'Quick target %', sw_rebuy_gap_pct: 'Lower re-buy gap %',
   sw_day_fall_pct: 'Pause buys after day fall %', sw_sell_wall_frac: 'Sell wall: book fraction', sw_min_profit_pct: 'In-profit threshold %',
   sw_orders_per_min: 'Max orders / min per wall', sw_limit_life_sec: 'Cancel unfilled limit after (s)', brokerage_per_order: 'Brokerage ₹ / order',
+  rsi_exit: 'Sell in-profit lots when RSI14 ≥ (0 = off)', count_charges: 'Count charges in profit (1/0)',
   poll_sec: 'Poll IIFL every (s)', last_buy_time: 'No buys after (HH:MM)',
   sc_enabled: 'Scalp on (1) / off (0)', sc_qty: 'Scalp qty per order', sc_target_pct: 'Scalp target %',
   sc_imbalance_x: 'Scalp: top-5 bid ≥ x × ask', sc_order_gap_sec: 'Scalp: 1 order every (s)', sc_max_open_orders: 'Scalp: max unfilled orders',
@@ -122,7 +123,8 @@ function render() {
   const h = S.heartbeat || {}, s = S.summary, p = S.params;
   $('mode').textContent = S.mode; $('mode').className = 'badge ' + (S.mode === 'LIVE' ? 'live' : 'paper');
   const fresh = S.quote_age_sec != null && S.quote_age_sec < 20;
-  const market = h.market === 'closed' ? '<span class="pill">Market closed</span>' : '';
+  const market = (h.session_expired ? '<span class="pill bad"><b>IIFL login expired – click Login to IIFL on the dashboard</b></span>' : '') +
+    (h.market === 'closed' ? '<span class="pill">Market closed</span>' : '');
   $('status').innerHTML = market +
     `<span class="pill ${fresh ? 'ok' : 'bad'}">● ${fresh ? 'Live data' : 'No fresh quote'}${S.quote_age_sec != null ? ' · ' + S.quote_age_sec + 's ago' : ''}</span>` +
     `<span class="pill">LTP <b>${h.ltp ?? '–'}</b></span><span class="pill">Bid ${h.bid ?? '–'} / Ask ${h.ask ?? '–'}</span>` +
@@ -138,7 +140,7 @@ function render() {
   const uwPct = s.underwater != null ? (s.underwater / s.underwater_cap * 100) : 0;
   $('kpi').innerHTML = `<div><span>Invested (open lots)</span><b>${rs(s.invested)}</b><span>of ${rs(s.capital)}</span></div>
     <div><span>Cash left</span><b>${rs(s.cash)}</b></div>
-    <div><span>Realised profit (after charges)</span><b class="${cls(s.realized_net)}">${rs(s.realized_net)}</b><span>before charges ${rs(s.realized_gross)} · charges ${rs(s.charges)}</span></div>
+    <div><span>Realised profit</span><b class="${cls(s.realized_net)}">${rs(s.realized_net)}</b><span>${s.count_charges ? 'after charges ' + rs(s.charges) : 'charges not counted (real account est. ' + rs(s.est_charges) + ')'}</span></div>
     <div><span>Wall trades</span><b class="${cls(s.by_kind.WALL.gross)}">${rs(s.by_kind.WALL.gross)}</b><span>${s.by_kind.WALL.closed} closed · ${s.by_kind.WALL.open} open · before charges</span></div>
     <div><span>Scalp trades</span><b class="${cls(s.by_kind.SCALP.gross)}">${rs(s.by_kind.SCALP.gross)}</b><span>${s.by_kind.SCALP.closed} closed · ${s.by_kind.SCALP.open} open · before charges</span></div>
     <div><span>Unrealised (open lots)</span><b class="${cls(s.unrealized)}">${rs(s.unrealized)}</b></div>
@@ -173,8 +175,8 @@ function renderTab() {
   if (TAB === 'events') html = '<tr><th>Time</th><th>Kind</th><th>Message</th></tr>' + S.events.map(e => `<tr><td>${e.ts.slice(5)}</td><td>${e.kind}</td><td style="white-space:normal">${esc(e.msg)}</td></tr>`).join('');
   if (TAB === 'orders') html = '<tr><th>#</th><th>Time</th><th>Type</th><th>Side</th><th class="num">Qty</th><th class="num">Limit</th><th>Status</th><th class="num">Fill</th><th>Lot</th></tr>' +
     S.orders.map(o => `<tr><td>${o.id}</td><td>${o.ts.slice(5)}</td><td>${o.kind}</td><td class="${o.side === 'BUY' ? 'pos' : 'neg'}">${o.side}</td><td class="num">${n(o.qty)}</td><td class="num">${o.limit_px}</td><td>${o.status}</td><td class="num">${o.fill_px ?? ''}</td><td>${o.lot_id ?? ''}</td></tr>`).join('');
-  if (TAB === 'closed') html = '<tr><th>#</th><th>Type</th><th>Bought</th><th>Sold</th><th class="num">Qty</th><th class="num">Buy</th><th class="num">Avg sell</th><th class="num">Net</th></tr>' +
-    S.closed.map(l => { const net = l.sold_value - l.qty * l.entry - l.charges; return `<tr><td>${l.id}</td><td>${l.kind}</td><td>${l.opened_at.slice(5, 16)}</td><td>${(l.closed_at || '').slice(5, 16)}</td><td class="num">${n(l.qty)}</td><td class="num">${l.entry.toFixed(2)}</td><td class="num">${(l.sold_value / l.qty).toFixed(2)}</td><td class="num ${cls(net)}">${rs(net)}</td></tr>`; }).join('');
+  if (TAB === 'closed') html = '<tr><th>#</th><th>Type</th><th>Bought</th><th>Sold</th><th>Exit</th><th class="num">Qty</th><th class="num">Buy</th><th class="num">Avg sell</th><th class="num">Profit</th></tr>' +
+    S.closed.map(l => { const net = l.sold_value - l.qty * l.entry - (S.summary.count_charges ? l.charges : 0); return `<tr><td>${l.id}</td><td>${l.kind}</td><td>${l.opened_at.slice(5, 16)}</td><td>${(l.closed_at || '').slice(5, 16)}</td><td>${esc(l.exit_reason || 'TARGET')}</td><td class="num">${n(l.qty)}</td><td class="num">${l.entry.toFixed(2)}</td><td class="num">${(l.sold_value / l.qty).toFixed(2)}</td><td class="num ${cls(net)}">${rs(net)}</td></tr>`; }).join('');
   $('tab').innerHTML = html || '<tr><td class="meta">Nothing yet</td></tr>';
 }
 document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
