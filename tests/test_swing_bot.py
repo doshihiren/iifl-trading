@@ -144,6 +144,9 @@ class TestSwingBot(unittest.TestCase):
 class TestPage(unittest.TestCase):
     def test_state_pause_params(self):
         import app as webapp
+        db.init_db()
+        sb.ensure_schema()
+        sb.set_state("live_mode", False)
         c = webapp.app.test_client()
         with c.session_transaction() as s:
             s["dashboard_authenticated"] = True
@@ -365,3 +368,246 @@ class TestDec2Rules(unittest.TestCase):
     def test_lots_are_not_closed_at_day_end(self):
         self.bot.end_of_day()
         self.assertEqual(len(sb.open_lots()), 2)
+
+
+class FakeIIFL:
+    """Stands in for broker.py in LIVE tests: records orders, fills them on request."""
+    SessionExpired = RuntimeError
+
+    def __init__(self):
+        self.sent, self.cancelled, self.book, self.owned = [], [], {}, None
+        self.n = 0
+
+    def build_order(self, *, instrument_id, exchange, side, quantity, product, tag=None):
+        return [{"instrumentId": str(instrument_id), "exchange": exchange, "transactionType": side,
+                 "quantity": str(int(quantity)), "product": product, "orderType": "MARKET", "validity": "DAY",
+                 "orderTag": tag}]
+
+    def place_order(self, payload):
+        self.n += 1
+        oid = f"IIFL{self.n}"
+        o = payload[0]
+        self.sent.append(o)
+        self.book[oid] = {"broker_order_id": oid, "tag": o["orderTag"], "status": "OPEN", "filled_qty": 0,
+                          "avg_price": None, "quantity": int(o["quantity"]), "side": o["transactionType"],
+                          "reject_reason": "", "raw_status": "open"}
+        return {"outcome": "ACCEPTED", "broker_order_id": oid, "message": "ok"}
+
+    def fill(self, oid, qty, price):
+        r = self.book[oid]
+        r["filled_qty"] = qty
+        r["avg_price"] = price
+        r["status"] = "COMPLETE" if qty >= r["quantity"] else "PARTIAL"
+
+    def order_book(self):
+        return [dict(r) for r in self.book.values()]
+
+    def cancel_order(self, oid):
+        self.cancelled.append(oid)
+        self.book[oid]["status"] = "CANCELLED"
+        return 200, {}
+
+    def positions(self):
+        return []
+
+    def holdings(self):
+        return []
+
+    def broker_owned_quantity(self, *a):
+        return self.owned if self.owned is not None else 10 ** 9
+
+
+class TestLive(unittest.TestCase):
+    def setUp(self):
+        import config
+        db.init_db()
+        sb.ensure_schema()
+        with db.tx() as c:
+            for t in ("swing_lots", "swing_orders", "swing_events", "swing_state"):
+                c.execute(f"DELETE FROM {t}")
+        self._cfg = (config.LIVE_TRADING, config.IIFL_TRADING_IP_AUTHORIZED)
+        config.LIVE_TRADING = config.IIFL_TRADING_IP_AUTHORIZED = True
+        sb.set_state("live_mode", True)
+        sb.set_state("params", {"live_sync_sec": 0})    # sync the order book on every quote
+        self.clk = Clock()
+        self.iifl = FakeIIFL()
+        self.bot = sb.SwingBot(now_fn=self.clk, broker_api=self.iifl)
+        h = history()
+        h[-1]["close"] = 66.5
+        self.bot.warmup(history_fn=lambda d0, d1: h)
+        self.vol = 1_000_000
+
+    def tearDown(self):
+        import config
+        config.LIVE_TRADING, config.IIFL_TRADING_IP_AUTHORIZED = self._cfg
+        sb.set_state("live_mode", False)
+        sb.set_state("halted", False)
+
+    def q(self, ltp, bids, asks, traded=500, step=1):
+        self.vol += traded
+        body = {"status": "Ok", "result": [{"ltp": ltp, "tradedVolume": self.vol, "averageTradedPrice": 65.0, "close": 66.0}]}
+        depth = {"result": [{"bids": [{"price": p, "quantity": q} for p, q in bids],
+                             "asks": [{"price": p, "quantity": q} for p, q in asks]}]}
+        self.bot.on_quote(body, depth)
+        self.clk.step(step)
+
+    def test_gate_needs_all_three(self):
+        import config
+        self.assertEqual(sb.current_mode(), "LIVE")
+        config.IIFL_TRADING_IP_AUTHORIZED = False
+        self.assertEqual(sb.current_mode(), "PAPER")
+        self.assertIn("IIFL_TRADING_IP_AUTHORIZED is false in .env", sb.live_gate())
+
+    def test_scalp_sends_real_limit_order_then_target(self):
+        self.q(66.55, [(66.50, 20000)], [(66.55, 3000)])
+        self.assertEqual(len(self.iifl.sent), 1)
+        o = self.iifl.sent[0]
+        self.assertEqual((o["transactionType"], o["orderType"], o["price"], o["quantity"], o["product"]),
+                         ("BUY", "LIMIT", "66.50", "10", "DELIVERY"))
+        self.assertTrue(o["orderTag"].startswith("SBC"))
+        self.iifl.fill("IIFL1", 10, 66.50)
+        self.q(66.50, [(66.50, 100)], [(66.55, 100)], step=3)   # sync -> lot; then a target sell is placed
+        lot = sb.open_lots("LIVE")[0]
+        self.assertEqual((lot["qty"], lot["entry"], lot["kind"]), (10, 66.5, "SCALP"))
+        sells = [s for s in self.iifl.sent if s["transactionType"] == "SELL"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual((sells[0]["orderType"], sells[0]["price"], sells[0]["quantity"]), ("LIMIT", "67.17", "10"))
+        sid = next(k for k, r in self.iifl.book.items() if r["side"] == "SELL")
+        self.iifl.fill(sid, 10, 67.17)
+        self.q(67.2, [(67.1, 100)], [(67.2, 100)], step=3)
+        self.assertEqual(len(sb.open_lots("LIVE")), 0)
+        self.assertEqual(db.row("SELECT exit_reason FROM swing_lots")["exit_reason"], "TARGET")
+        self.assertAlmostEqual(sb.summary(67.2, "LIVE")["realized_net"], 6.7, places=2)
+
+    def test_live_limits(self):
+        sb.set_state("params", {"live_max_qty_per_order": 5, "live_max_capital": 340, "live_sync_sec": 0})
+        self.q(66.55, [(66.50, 20000)], [(66.55, 3000)])
+        self.assertEqual(self.iifl.sent[0]["quantity"], "5")              # capped per order
+        self.q(66.55, [(66.50, 20000)], [(66.55, 3000)], step=2)
+        self.assertEqual(len(self.iifl.sent), 1)                         # ₹400 cap: 5 x 66.5 already used
+        self.assertIn("live capital", sb.get_state("heartbeat")["block"])
+
+    def test_unfilled_buy_cancelled_at_iifl(self):
+        self.q(66.55, [(66.50, 20000)], [(66.55, 3000)])
+        for _ in range(25):
+            self.q(66.60, [(66.55, 100)], [(66.60, 3000)])             # signal gone, price away
+        self.assertIn("IIFL1", self.iifl.cancelled)
+        self.assertEqual(db.row("SELECT status FROM swing_orders WHERE broker_order_id='IIFL1'")["status"], "CANCELLED")
+
+    def test_mismatch_pauses_buys(self):
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind) "
+                      "VALUES('LIVE',50,50,66.0,66.66,'2026-11-30 09:30:00','SCALP')")
+        self.iifl.owned = 20
+        self.q(66.55, [(66.50, 100)], [(66.55, 100)])
+        self.assertTrue(sb.get_state("paused"))
+        self.assertTrue(db.rows("SELECT * FROM swing_events WHERE kind='MISMATCH'"))
+
+    def test_rsi_exit_cancels_target_then_sells_at_bid(self):
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind) "
+                      "VALUES('LIVE',10,10,66.0,66.66,'2026-11-30 09:30:00','SCALP')")
+        self.q(66.2, [(66.2, 100)], [(66.25, 100)])                    # target sell placed
+        self.assertEqual(self.iifl.sent[-1]["price"], "66.66")
+        self.bot.minutes.closes = [60 + i * 0.1 for i in range(60)]     # RSI 100
+        self.q(66.4, [(66.4, 100)], [(66.45, 100)], step=3)             # cancel target
+        self.assertIn("IIFL1", self.iifl.cancelled)
+        self.bot.minutes.closes = [60 + i * 0.1 for i in range(60)]
+        self.q(66.4, [(66.4, 100)], [(66.45, 100)], step=3)             # sync sees cancel -> sell at bid
+        last = self.iifl.sent[-1]
+        self.assertEqual((last["transactionType"], last["price"]), ("SELL", "66.40"))
+        self.assertEqual(len(self.iifl.sent), 2)                       # no churn
+
+    def test_never_sends_below_cost_and_halt_stops_everything(self):
+        sb.set_state("halted", True)
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind) "
+                      "VALUES('LIVE',10,10,66.0,66.66,'2026-11-30 09:30:00','SCALP')")
+        self.q(66.55, [(66.50, 20000)], [(66.55, 3000)])
+        self.assertEqual(self.iifl.sent, [])
+
+    def test_old_day_orders_expire_and_targets_return(self):
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind) "
+                      "VALUES('LIVE',10,10,66.0,66.66,'2026-11-27 09:30:00','SCALP')")
+            c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, status, lot_id, kind, broker_order_id) "
+                      "VALUES('LIVE','2026-11-27 09:31:00','SELL',10,66.66,'OPEN',1,'SCALP','OLD1')")
+        self.bot.warmup(history_fn=lambda d0, d1: history())
+        self.assertEqual(db.row("SELECT status FROM swing_orders WHERE broker_order_id='OLD1'")["status"], "EXPIRED")
+        self.q(66.2, [(66.2, 100)], [(66.25, 100)])
+        self.assertEqual((self.iifl.sent[-1]["transactionType"], self.iifl.sent[-1]["price"]), ("SELL", "66.66"))
+
+
+class TestWallTraded(unittest.TestCase):
+    """7 Dec 2026: a 2 L bid wall that really trades -> one buy of 5 x scalp qty at that price."""
+
+    def setUp(self):
+        db.init_db()
+        sb.ensure_schema()
+        with db.tx() as c:
+            for t in ("swing_lots", "swing_orders", "swing_events", "swing_state"):
+                c.execute(f"DELETE FROM {t}")
+        sb.set_state("params", {"sc_enabled": 0})          # isolate the rule
+        self.clk = Clock()
+        self.bot = sb.SwingBot(now_fn=self.clk)
+        self.bot.warmup(history_fn=lambda d0, d1: history())
+        self.vol = 1_000_000
+
+    def q(self, ltp, bid_qty, traded, rsi_high=False):
+        self.vol += traded
+        body = {"status": "Ok", "result": [{"ltp": ltp, "tradedVolume": self.vol, "close": 66.0}]}
+        bids = [{"price": 66.00, "quantity": bid_qty}] if bid_qty else [{"price": 65.95, "quantity": 500}]
+        depth = {"result": [{"bids": bids, "asks": [{"price": 66.05, "quantity": 800}]}]}
+        if rsi_high:
+            self.bot.minutes.closes = [60 + i * 0.1 for i in range(60)]
+        self.bot.on_quote(body, depth)
+        self.clk.step()
+
+    def test_buys_50_once_when_2L_executes(self):
+        self.q(66.05, 250_000, 0)
+        self.q(66.00, 150_000, 100_000)          # 1 L executed at the level
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders WHERE kind='WALLHIT'"), 0)
+        self.q(66.00, 40_000, 120_000, rsi_high=True)   # 2.1 L executed – RSI ignored
+        o = db.rows("SELECT * FROM swing_orders WHERE kind='WALLHIT'")
+        self.assertEqual(len(o), 1)
+        self.assertEqual((o[0]["qty"], o[0]["limit_px"]), (50, 66.0))
+        self.q(66.00, 10_000, 30_000)
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders WHERE kind='WALLHIT'"), 1)   # once per wall
+
+    def test_wall_eaten_completely_counts(self):
+        self.q(66.05, 210_000, 0)
+        self.q(65.95, 0, 250_000)                # level gone, price traded through it
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders WHERE kind='WALLHIT'"), 1)
+
+    def test_cancelled_wall_does_not_count(self):
+        self.q(66.05, 250_000, 0)
+        self.q(66.10, 0, 1_000)                  # vanished, price above, little volume
+        self.assertEqual(db.scalar("SELECT COUNT(*) FROM swing_orders WHERE kind='WALLHIT'"), 0)
+
+    def test_fixed_qty_setting(self):
+        sb.set_state("params", {"sc_enabled": 0, "wh_qty": 200})
+        self.q(66.05, 250_000, 0)
+        self.q(66.00, 10_000, 250_000)
+        self.assertEqual(db.row("SELECT qty FROM swing_orders WHERE kind='WALLHIT'")["qty"], 200)
+
+
+class TestLivePage(unittest.TestCase):
+    def test_go_live_needs_typed_word_and_cancel_all_halts(self):
+        import app as webapp
+        db.init_db()
+        sb.ensure_schema()
+        c = webapp.app.test_client()
+        with c.session_transaction() as s:
+            s["dashboard_authenticated"] = True
+        self.assertEqual(c.post("/iifl/api/sbc-swing/live", json={"on": True}).status_code, 400)
+        r = c.post("/iifl/api/sbc-swing/live", json={"on": True, "confirm": "LIVE"}).get_json()["result"]
+        self.assertTrue(r["live_requested"])
+        st = c.get("/iifl/api/sbc-swing/state").get_json()["result"]
+        self.assertTrue(st["live_requested"])
+        c.post("/iifl/api/sbc-swing/cancel-all", json={})
+        self.assertTrue(sb.get_state("halted") and sb.get_state("paused") and sb.get_state("cancel_all"))
+        c.post("/iifl/api/sbc-swing/resume", json={})
+        self.assertFalse(sb.get_state("halted"))
+        c.post("/iifl/api/sbc-swing/live", json={"on": False})
+        self.assertFalse(sb.get_state("live_mode"))
+        self.assertEqual(c.post("/iifl/api/sbc-swing/params", json={"params": {"live_max_capital": 99_000_000}}).status_code, 400)

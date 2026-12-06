@@ -40,8 +40,8 @@
 <body>
 <div class="wrap">
   <div class="top">
-    <div><h1>📈 SBC Swing Bot <span class="badge paper" id="mode">PAPER</span></h1>
-      <p class="sub">2 L wall = big buy (300–1500, +1–1.5%) · bid-heavy book + RSI rising + above VWAP = scalp buy (small qty, +1%) · any lot in profit sells when RSI14 ≥ 80 · limit orders · no stop-loss · ₹10 L underwater cap</p></div>
+    <div><h1>📈 SBC Swing Bot <span class="badge paper" id="mode">…</span></h1>
+      <p class="sub">2 L wall = big buy (300–1500, +1–1.5%) · 2 L bid wall actually traded = one buy of 5× scalp qty · bid-heavy book + RSI rising + above VWAP = scalp buy (+1%) · any lot in profit sells when RSI14 ≥ 80 · limit orders · no stop-loss · ₹10 L underwater cap</p></div>
     <div class="nav"><a href="/iifl/svie">📦 SVIE Backtest</a><a href="/iifl/reports">📊 Reports</a><a href="/iifl/">← Dashboard</a></div>
   </div>
 
@@ -50,6 +50,17 @@
     <div class="bar" style="margin-top:12px">
       <button id="pauseBtn" onclick="togglePause()">…</button>
       <span class="meta" id="pauseNote"></span>
+    </div>
+  </div>
+
+  <div class="card" id="liveCard">
+    <h2>Live trading</h2>
+    <div class="bar" id="liveStatus"></div>
+    <div class="bar" style="margin-top:12px">
+      <button id="liveBtn" onclick="toggleLive()">…</button>
+      <button class="stop" onclick="cancelAll()">⛔ Cancel all LIVE orders &amp; halt</button>
+      <button class="secondary" id="resumeBtn" onclick="resumeLive()" style="display:none">▶ Resume (re-place targets)</button>
+      <span class="meta" id="liveMsg"></span>
     </div>
   </div>
 
@@ -81,7 +92,7 @@
       <button class="secondary" onclick="resetSettings()">Back to defaults</button>
       <span class="meta" id="setMsg"></span>
     </div>
-    <div class="note" style="margin-top:12px"><b>Paper mode:</b> signals come from the real IIFL order book, but orders are simulated – nothing is sent to IIFL.
+    <div class="note" style="margin-top:12px"><b>Live mode:</b> real LIMIT orders (delivery) go to IIFL, capped by the three LIVE limits above. Each lot's target rests at IIFL as a sell limit and is re-placed every morning. If IIFL ever shows fewer SBC shares than the bot's live lots, new buys pause by themselves.<br><b>Paper mode:</b> signals come from the real IIFL order book, but orders are simulated – nothing is sent to IIFL.
       A paper buy fills when the price trades at or below your limit; a paper sell when it trades at or above. Real fills can be slower or partial.</div>
   </div>
 </div>
@@ -100,6 +111,10 @@ const LABELS = {
   sw_target_pct: 'Target % per lot', sw_quick_target_pct: 'Quick target %', sw_rebuy_gap_pct: 'Lower re-buy gap %',
   sw_day_fall_pct: 'Pause buys after day fall %', sw_sell_wall_frac: 'Sell wall: book fraction', sw_min_profit_pct: 'In-profit threshold %',
   sw_orders_per_min: 'Max orders / min per wall', sw_limit_life_sec: 'Cancel unfilled limit after (s)', brokerage_per_order: 'Brokerage ₹ / order',
+  wh_enabled: 'Wall-traded buy on (1) / off (0)', wh_traded_qty: 'Wall-traded: shares executed at bid wall ≥',
+  wh_mult: 'Wall-traded: buy scalp qty ×', wh_qty: 'Wall-traded: fixed qty (0 = use ×)',
+  live_max_qty_per_order: 'LIVE: max shares per order', live_max_capital: 'LIVE: max ₹ in live lots + buy orders',
+  live_max_orders_per_min: 'LIVE: max orders per minute',
   rsi_exit: 'Sell in-profit lots when RSI14 ≥ (0 = off)', count_charges: 'Count charges in profit (1/0)',
   poll_sec: 'Poll IIFL every (s)', last_buy_time: 'No buys after (HH:MM)',
   sc_enabled: 'Scalp on (1) / off (0)', sc_qty: 'Scalp qty per order', sc_target_pct: 'Scalp target %',
@@ -122,6 +137,16 @@ async function refresh() {
 function render() {
   const h = S.heartbeat || {}, s = S.summary, p = S.params;
   $('mode').textContent = S.mode; $('mode').className = 'badge ' + (S.mode === 'LIVE' ? 'live' : 'paper');
+  const rc = S.recon;
+  $('liveStatus').innerHTML = (S.mode === 'LIVE'
+      ? `<span class="pill bad"><b>LIVE – real IIFL orders</b></span><span class="pill">Max ${n(p.live_max_qty_per_order)} sh/order · ₹${n(p.live_max_capital)} total · ${p.live_max_orders_per_min} orders/min</span>`
+      : `<span class="pill">PAPER – nothing is sent to IIFL</span>`) +
+    (S.live_requested && S.live_gate.length ? S.live_gate.map(g => `<span class="pill warn">Not live: ${esc(g)}</span>`).join('') : '') +
+    (S.halted ? '<span class="pill bad"><b>HALTED – no LIVE orders until Resume</b></span>' : '') +
+    (rc ? `<span class="pill ${rc.broker_qty < rc.bot_qty ? 'bad' : 'ok'}">IIFL holds ${n(rc.broker_qty)} · bot lots ${n(rc.bot_qty)} (${esc(rc.ts.slice(11))})</span>` : '');
+  $('liveBtn').className = S.live_requested ? 'secondary' : 'go';
+  $('liveBtn').textContent = S.live_requested ? '↩ Back to PAPER' : '🔴 Go LIVE';
+  $('resumeBtn').style.display = S.halted ? '' : 'none';
   const fresh = S.quote_age_sec != null && S.quote_age_sec < 20;
   const market = (h.session_expired ? '<span class="pill bad"><b>IIFL login expired – click Login to IIFL on the dashboard</b></span>' : '') +
     (h.market === 'closed' ? '<span class="pill">Market closed</span>' : '');
@@ -142,6 +167,7 @@ function render() {
     <div><span>Cash left</span><b>${rs(s.cash)}</b></div>
     <div><span>Realised profit</span><b class="${cls(s.realized_net)}">${rs(s.realized_net)}</b><span>${s.count_charges ? 'after charges ' + rs(s.charges) : 'charges not counted (real account est. ' + rs(s.est_charges) + ')'}</span></div>
     <div><span>Wall trades</span><b class="${cls(s.by_kind.WALL.gross)}">${rs(s.by_kind.WALL.gross)}</b><span>${s.by_kind.WALL.closed} closed · ${s.by_kind.WALL.open} open · before charges</span></div>
+    <div><span>Wall-traded buys</span><b class="${cls(s.by_kind.WALLHIT.gross)}">${rs(s.by_kind.WALLHIT.gross)}</b><span>${s.by_kind.WALLHIT.closed} closed · ${s.by_kind.WALLHIT.open} open</span></div>
     <div><span>Scalp trades</span><b class="${cls(s.by_kind.SCALP.gross)}">${rs(s.by_kind.SCALP.gross)}</b><span>${s.by_kind.SCALP.closed} closed · ${s.by_kind.SCALP.open} open · before charges</span></div>
     <div><span>Unrealised (open lots)</span><b class="${cls(s.unrealized)}">${rs(s.unrealized)}</b></div>
     <div><span>Underwater lots</span><b class="${uwPct > 80 ? 'neg' : ''}">${rs(s.underwater)}</b><span>cap ${rs(s.underwater_cap)} · ${uwPct.toFixed(0)}%</span></div>
@@ -156,10 +182,10 @@ function render() {
   }
   $('book').innerHTML = rows;
   const walls = [...((h.walls || {}).BID || []).map(w => ({...w, s: 'BUY'})), ...((h.walls || {}).ASK || []).map(w => ({...w, s: 'SELL'}))];
-  $('walls').innerHTML = '<tr><th>Side</th><th class="num">Price</th><th class="num">Qty</th><th class="num">Age</th><th class="num">Traded since</th></tr>' +
+  $('walls').innerHTML = '<tr><th>Side</th><th class="num">Price</th><th class="num">Qty now</th><th class="num">Age</th><th class="num">Traded since</th><th class="num">Executed at level</th></tr>' +
     (walls.length ? walls.map(w => `<tr><td class="${w.s === 'BUY' ? 'pos' : 'neg'}">${w.s}</td><td class="num">${w.price}</td><td class="num">${n(w.qty)}</td>
-      <td class="num ${w.age >= p.sw_wall_hold_sec ? 'ok' : ''}">${w.age}s</td><td class="num ${w.traded >= p.sw_wall_confirm_qty ? 'ok' : ''}">${n(w.traded)}</td></tr>`).join('')
-      : `<tr><td colspan="5" class="meta">No level with ≥ ${n(W)} shares right now</td></tr>`);
+      <td class="num ${w.age >= p.sw_wall_hold_sec ? 'ok' : ''}">${w.age}s</td><td class="num ${w.traded >= p.sw_wall_confirm_qty ? 'ok' : ''}">${n(w.traded)}</td><td class="num ${w.executed >= p.wh_traded_qty ? 'ok' : ''}">${w.s === 'BUY' ? n(w.executed) : ''}</td></tr>`).join('')
+      : `<tr><td colspan="6" class="meta">No level with ≥ ${n(W)} shares right now</td></tr>`);
   // lots
   $('lotsNote').textContent = S.lots.length ? `· ${S.lots.length} lots, each with its own target` : '';
   $('lots').innerHTML = '<tr><th>#</th><th>Type</th><th>Bought</th><th class="num">Qty</th><th class="num">Buy</th><th class="num">Target</th><th class="num">To target</th><th class="num">MTM</th></tr>' +
@@ -173,8 +199,8 @@ function render() {
 function renderTab() {
   let html = '';
   if (TAB === 'events') html = '<tr><th>Time</th><th>Kind</th><th>Message</th></tr>' + S.events.map(e => `<tr><td>${e.ts.slice(5)}</td><td>${e.kind}</td><td style="white-space:normal">${esc(e.msg)}</td></tr>`).join('');
-  if (TAB === 'orders') html = '<tr><th>#</th><th>Time</th><th>Type</th><th>Side</th><th class="num">Qty</th><th class="num">Limit</th><th>Status</th><th class="num">Fill</th><th>Lot</th></tr>' +
-    S.orders.map(o => `<tr><td>${o.id}</td><td>${o.ts.slice(5)}</td><td>${o.kind}</td><td class="${o.side === 'BUY' ? 'pos' : 'neg'}">${o.side}</td><td class="num">${n(o.qty)}</td><td class="num">${o.limit_px}</td><td>${o.status}</td><td class="num">${o.fill_px ?? ''}</td><td>${o.lot_id ?? ''}</td></tr>`).join('');
+  if (TAB === 'orders') html = '<tr><th>#</th><th>Time</th><th>Type</th><th>Side</th><th class="num">Qty</th><th class="num">Limit</th><th>Status</th><th class="num">Filled</th><th class="num">Avg</th><th>Lot</th><th>IIFL order / note</th></tr>' +
+    S.orders.map(o => `<tr><td>${o.id}</td><td>${o.ts.slice(5)}</td><td>${o.kind}</td><td class="${o.side === 'BUY' ? 'pos' : 'neg'}">${o.side}</td><td class="num">${n(o.qty)}</td><td class="num">${o.limit_px}</td><td class="${o.status === 'REJECTED' ? 'bad' : ''}">${o.status}</td><td class="num">${o.filled_qty ?? ''}</td><td class="num">${o.fill_px ?? o.avg_px ?? ''}</td><td>${o.lot_id ?? ''}</td><td class="meta" style="white-space:normal">${esc(o.broker_order_id || '')} ${esc(o.message || '')}</td></tr>`).join('');
   if (TAB === 'closed') html = '<tr><th>#</th><th>Type</th><th>Bought</th><th>Sold</th><th>Exit</th><th class="num">Qty</th><th class="num">Buy</th><th class="num">Avg sell</th><th class="num">Profit</th></tr>' +
     S.closed.map(l => { const net = l.sold_value - l.qty * l.entry - (S.summary.count_charges ? l.charges : 0); return `<tr><td>${l.id}</td><td>${l.kind}</td><td>${l.opened_at.slice(5, 16)}</td><td>${(l.closed_at || '').slice(5, 16)}</td><td>${esc(l.exit_reason || 'TARGET')}</td><td class="num">${n(l.qty)}</td><td class="num">${l.entry.toFixed(2)}</td><td class="num">${(l.sold_value / l.qty).toFixed(2)}</td><td class="num ${cls(net)}">${rs(net)}</td></tr>`; }).join('');
   $('tab').innerHTML = html || '<tr><td class="meta">Nothing yet</td></tr>';
@@ -193,6 +219,24 @@ async function saveSettings() {
   catch (e) { $('setMsg').className = 'bad'; $('setMsg').textContent = e.message; }
 }
 async function resetSettings() { try { await api('/iifl/api/sbc-swing/params', {params: {}}); built = false; refresh(); $('setMsg').textContent = 'Defaults restored.'; } catch (e) { $('setMsg').textContent = e.message; } }
+async function toggleLive() {
+  try {
+    if (S.live_requested) { await api('/iifl/api/sbc-swing/live', {on: false}); }
+    else {
+      const w = prompt('REAL MONEY: the bot will send real limit orders to IIFL.\n' +
+        `Limits now: ${S.params.live_max_qty_per_order} shares/order, ₹${S.params.live_max_capital} in total.\nType LIVE to confirm:`);
+      if (w !== 'LIVE') { $('liveMsg').textContent = 'Not switched – you must type LIVE.'; return; }
+      const r = await api('/iifl/api/sbc-swing/live', {on: true, confirm: 'LIVE'});
+      $('liveMsg').textContent = r.mode === 'LIVE' ? 'LIVE is on.' : 'Switched on, but still PAPER: ' + r.live_gate.join('; ');
+    }
+    refresh();
+  } catch (e) { $('liveMsg').textContent = e.message; }
+}
+async function cancelAll() {
+  if (!confirm('Cancel every working LIVE order at IIFL and halt all new LIVE orders?')) return;
+  await api('/iifl/api/sbc-swing/cancel-all', {}); refresh();
+}
+async function resumeLive() { await api('/iifl/api/sbc-swing/resume', {}); refresh(); }
 async function togglePause() { await api('/iifl/api/sbc-swing/pause', {paused: !S.paused}); refresh(); }
 
 refresh(); setInterval(refresh, 3000);
