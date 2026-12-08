@@ -1,5 +1,6 @@
 """SBC swing bot (PAPER) – driven with fake IIFL quotes. python -m unittest tests.test_swing_bot"""
 
+import json
 import os
 import sys
 import tempfile
@@ -611,3 +612,48 @@ class TestLivePage(unittest.TestCase):
         c.post("/iifl/api/sbc-swing/live", json={"on": False})
         self.assertFalse(sb.get_state("live_mode"))
         self.assertEqual(c.post("/iifl/api/sbc-swing/params", json={"params": {"live_max_capital": 99_000_000}}).status_code, 400)
+
+
+class TestLiveRateLimits(TestLive):
+    """8 Dec 2026: many lots re-placing targets must never block buys."""
+
+    def test_target_sells_do_not_block_buys(self):
+        with db.tx() as c:
+            for i in range(40):
+                c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind) "
+                          "VALUES('LIVE',10,10,?,?,'2026-11-30 09:30:00','SCALP')", (66.0 + i * 0.01, 66.7 + i * 0.01))
+        sb.set_state("params", {"live_sync_sec": 0, "live_max_capital": 1_000_000})
+        for _ in range(15):
+            self.q(66.55, [(66.50, 20000)], [(66.55, 3000)])
+        buys = [o for o in self.iifl.sent if o["transactionType"] == "BUY"]
+        sells = [o for o in self.iifl.sent if o["transactionType"] == "SELL"]
+        self.assertGreaterEqual(len(buys), 3)            # scalps kept going (3 open max, 1/sec)
+        self.assertGreater(len(sells), 20)               # targets placed from their own budget
+        self.assertNotIn("limit", sb.get_state("heartbeat")["block"] or "")
+        first = sells[0]
+        self.assertEqual(first["price"], "66.70")        # nearest target first
+
+    def test_per_second_cap(self):
+        with db.tx() as c:
+            for i in range(20):
+                c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind) "
+                          "VALUES('LIVE',10,10,66.0,66.7,'2026-11-30 09:30:00','SCALP')")
+        self.q(66.2, [(66.2, 100)], [(66.25, 100)])
+        self.assertEqual(len(self.iifl.sent), 5)         # 5 orders in this second, rest next second
+        self.assertIn("waiting", sb.get_state("heartbeat")["sells"])
+
+    def test_exit_intent_kept_when_rate_limited(self):
+        sb.set_state("params", {"live_sync_sec": 0, "live_max_sell_orders_per_min": 1})
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind) "
+                      "VALUES('LIVE',10,10,66.0,66.7,'2026-11-30 09:30:00','SCALP')")
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind, exit_intent) "
+                      "VALUES('LIVE',10,10,66.0,66.7,'2026-11-30 09:30:00','SCALP',?)",
+                      (json.dumps({"why": "RSI_EXIT", "price": 66.4, "qty": 10}),))
+        self.q(66.4, [(66.4, 100)], [(66.45, 100)])
+        self.assertEqual(self.iifl.sent[0]["price"], "66.40")       # the RSI exit goes first
+        rows = db.rows("SELECT exit_intent FROM swing_lots ORDER BY id")
+        self.assertIsNone(rows[1]["exit_intent"])                    # placed -> cleared
+        self.assertEqual(len(self.iifl.sent), 1)                      # sell budget 1/min: the target waits
+        self.q(66.4, [(66.4, 100)], [(66.45, 100)])
+        self.assertEqual(len(self.iifl.sent), 1)

@@ -68,7 +68,9 @@ BOT_DEFAULTS = {
     # ---- LIVE limits (start small)
     "live_max_qty_per_order": 50,
     "live_max_capital": 50_000.0,
-    "live_max_orders_per_min": 20,
+    "live_max_orders_per_min": 30,        # BUY orders per minute
+    "live_max_sell_orders_per_min": 60,   # SELL orders (targets / exits) per minute – separate budget
+    "live_max_orders_per_sec": 5,         # all LIVE orders, any side (well under SEBI's 10/sec)
     "live_sync_sec": 2.0,
     "live_recon_sec": 60,
 }
@@ -167,7 +169,11 @@ def validate_params(raw):
     if p["live_max_capital"] > p["capital"]:
         raise ValueError("Live capital cannot be above capital")
     if not 1 <= p["live_max_orders_per_min"] <= 120:
-        raise ValueError("Live orders per minute must be 1–120")
+        raise ValueError("Live buy orders per minute must be 1–120")
+    if not 1 <= p["live_max_sell_orders_per_min"] <= 240:
+        raise ValueError("Live sell orders per minute must be 1–240")
+    if not 1 <= p["live_max_orders_per_sec"] <= 9:
+        raise ValueError("Live orders per second must be 1–9 (SEBI's threshold is 10)")
     return out
 
 
@@ -437,6 +443,7 @@ class SwingBot:
             self._live_exits(ts, p)
         info["block"] = self.last_block
         info["scalp"] = self.scalp_note
+        info["sells"] = getattr(self, "sell_note", None)
         set_state("heartbeat", info)
 
     @staticmethod
@@ -538,10 +545,16 @@ class SwingBot:
                 qty = min(qty, int((p["live_max_capital"] - used) // max(limit, 0.01)))
                 if qty < 1:
                     return None, f"live capital limit ₹{p['live_max_capital']:,.0f} reached"
-            since = (self.now_fn() - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
-            if db.scalar("SELECT COUNT(*) FROM swing_orders WHERE mode='LIVE' AND ts >= ?", (since,)) \
-                    >= p["live_max_orders_per_min"]:
-                return None, f"live order limit {p['live_max_orders_per_min']}/min"
+            now = self.now_fn()
+            sec = now.strftime("%Y-%m-%d %H:%M:%S")
+            if db.scalar("SELECT COUNT(*) FROM swing_orders WHERE mode='LIVE' AND ts >= ?", (sec,)) \
+                    >= p["live_max_orders_per_sec"]:
+                return None, f"live limit {p['live_max_orders_per_sec']} orders/sec"
+            since = (now - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+            cap = p["live_max_orders_per_min"] if side == "BUY" else p["live_max_sell_orders_per_min"]
+            if db.scalar("SELECT COUNT(*) FROM swing_orders WHERE mode='LIVE' AND side=? AND ts >= ?",
+                         (side, since)) >= cap:
+                return None, f"live {side.lower()} limit {cap}/min"
         tag = self._tag(ts, side, kind) if mode == "LIVE" else None
         with db.tx() as c:
             c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status, lot_id, kind, tag) "
@@ -849,9 +862,12 @@ class SwingBot:
         """Every open LIVE lot keeps exactly one resting SELL limit at IIFL: its exit
         intent (RSI / sell wall) if set, else its target. Nothing is placed while an
         order for the lot (its buy, or a sell) is still working."""
-        for l in open_lots("LIVE"):
-            if active_orders("LIVE", lot_id=l["id"]):
-                continue
+        busy = {o["lot_id"] for o in active_orders("LIVE") if o["lot_id"]}
+        todo = [l for l in open_lots("LIVE") if l["id"] not in busy]
+        # RSI / sell-wall exits first, then targets nearest the price (most likely to fill)
+        todo.sort(key=lambda l: (0 if l["exit_intent"] else 1, l["target"]))
+        self.sell_note = f"{len(todo)} lot(s) waiting for a target order" if todo else None
+        for l in todo:
             intent = None
             if l["exit_intent"]:
                 try:
@@ -862,14 +878,16 @@ class SwingBot:
                 qty, price, why = min(int(intent["qty"]), l["open_qty"]), float(intent["price"]), intent["why"]
                 if price < l["entry"]:
                     qty, price, why = l["open_qty"], l["target"], "TARGET"
-                with db.tx() as c:
-                    c.execute("UPDATE swing_lots SET exit_intent=NULL WHERE id=?", (l["id"],))
             else:
                 qty, price, why = l["open_qty"], l["target"], "TARGET"
             oid, err = self._place(ts, "SELL", qty, price, l["kind"], {"why": why}, lot_id=l["id"], p=p)
             if err:
-                self.last_block = f"sell for lot #{l['id']}: {err}"
+                # keep the exit intent: it is retried next second. Sells never block buys.
+                self.sell_note = f"{len(todo)} lot(s) waiting for a sell order ({err})"
                 break
+            if intent:
+                with db.tx() as c:
+                    c.execute("UPDATE swing_lots SET exit_intent=NULL WHERE id=?", (l["id"],))
 
     def _live_recon(self, now, ts, p):
         if self._last_recon and (now - self._last_recon).total_seconds() < p["live_recon_sec"]:

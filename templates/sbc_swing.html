@@ -114,7 +114,8 @@ const LABELS = {
   wh_enabled: 'Wall-traded buy on (1) / off (0)', wh_traded_qty: 'Wall-traded: shares executed at bid wall ≥',
   wh_mult: 'Wall-traded: buy scalp qty ×', wh_qty: 'Wall-traded: fixed qty (0 = use ×)',
   live_max_qty_per_order: 'LIVE: max shares per order', live_max_capital: 'LIVE: max ₹ in live lots + buy orders',
-  live_max_orders_per_min: 'LIVE: max orders per minute',
+  live_max_orders_per_min: 'LIVE: max BUY orders per minute', live_max_sell_orders_per_min: 'LIVE: max SELL orders per minute',
+  live_max_orders_per_sec: 'LIVE: max orders per second (all)',
   rsi_exit: 'Sell in-profit lots when RSI14 ≥ (0 = off)', count_charges: 'Count charges in profit (1/0)',
   poll_sec: 'Poll IIFL every (s)', last_buy_time: 'No buys after (HH:MM)',
   sc_enabled: 'Scalp on (1) / off (0)', sc_qty: 'Scalp qty per order', sc_target_pct: 'Scalp target %',
@@ -139,7 +140,7 @@ function render() {
   $('mode').textContent = S.mode; $('mode').className = 'badge ' + (S.mode === 'LIVE' ? 'live' : 'paper');
   const rc = S.recon;
   $('liveStatus').innerHTML = (S.mode === 'LIVE'
-      ? `<span class="pill bad"><b>LIVE – real IIFL orders</b></span><span class="pill">Max ${n(p.live_max_qty_per_order)} sh/order · ₹${n(p.live_max_capital)} total · ${p.live_max_orders_per_min} orders/min</span>`
+      ? `<span class="pill bad"><b>LIVE – real IIFL orders</b></span><span class="pill">Max ${n(p.live_max_qty_per_order)} sh/order · ₹${n(p.live_max_capital)} total · ${p.live_max_orders_per_min} buys + ${p.live_max_sell_orders_per_min} sells /min · ${p.live_max_orders_per_sec}/sec</span>`
       : `<span class="pill">PAPER – nothing is sent to IIFL</span>`) +
     (S.live_requested && S.live_gate.length ? S.live_gate.map(g => `<span class="pill warn">Not live: ${esc(g)}</span>`).join('') : '') +
     (S.halted ? '<span class="pill bad"><b>HALTED – no LIVE orders until Resume</b></span>' : '') +
@@ -158,7 +159,8 @@ function render() {
     (h.scalp ? `<span class="pill ${/x$/.test(h.scalp) ? 'ok' : ''}">Scalp: ${esc(h.scalp)}</span>` : '') +
     (h.depth_levels === 0 ? '<span class="pill bad">No order-book levels from IIFL – walls cannot be seen</span>' : `<span class="pill">Depth levels ${h.depth_levels ?? '–'}</span>`) +
     (h.total_bid_qty ? `<span class="pill">Total bid ${n(h.total_bid_qty)} / ask ${n(h.total_ask_qty)}</span>` : '') +
-    (h.block ? `<span class="pill warn">Last buy signal skipped: ${esc(h.block)}</span>` : '');
+    (h.block ? `<span class="pill warn">Last buy signal skipped: ${esc(h.block)}</span>` : '') +
+    (h.sells ? `<span class="pill">Sells: ${esc(h.sells)}</span>` : '');
   $('pauseBtn').className = S.paused ? 'go' : 'stop';
   $('pauseBtn').textContent = S.paused ? '▶ Allow new buys' : '⏸ Pause new buys';
   $('pauseNote').textContent = S.paused ? 'Paused – targets still sell, no new buys.' : 'Running – new buys allowed when rules agree.';
