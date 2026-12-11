@@ -73,6 +73,7 @@ BOT_DEFAULTS = {
     "live_max_orders_per_sec": 5,         # all LIVE orders, any side (well under SEBI's 10/sec)
     "live_sync_sec": 2.0,
     "live_recon_sec": 60,
+    "market_protection_pct": 0.0,  # sent as marketProtectionPercent on MARKET orders if > 0 (IIFL/SEBI)
 }
 
 SCHEMA = """
@@ -172,6 +173,10 @@ def validate_params(raw):
         raise ValueError("Live buy orders per minute must be 1–120")
     if not 1 <= p["live_max_sell_orders_per_min"] <= 240:
         raise ValueError("Live sell orders per minute must be 1–240")
+    if not 1 <= p["qty_min"] <= p["qty_max"] <= 5000:
+        raise ValueError("Quantities must be 1 ≤ min ≤ max ≤ 5,000")
+    if p["max_qty_per_min"] < p["qty_min"]:
+        raise ValueError("Max shares per minute must be at least the min quantity")
     if not 1 <= p["live_max_orders_per_sec"] <= 9:
         raise ValueError("Live orders per second must be 1–9 (SEBI's threshold is 10)")
     return out
@@ -292,6 +297,12 @@ class Minutes:
     def rsi_prev(self):
         return rsi_last(self.closes[:-1])
 
+    def vol_ratio(self):
+        if len(self.vols) < 21:
+            return 0.0
+        avg = sum(self.vols[-21:-1]) / 20
+        return self.vols[-1] / avg if avg > 0 else 0.0
+
     def vol_high(self, x):
         if len(self.vols) < 21:
             return False
@@ -319,6 +330,7 @@ class SwingBot:
         self.last_scalp = None
         self.scalp_note = None
         self._bids, self._asks = [], []
+        self._ltp, self._vwap, self._ratio = None, None, 0.0
         self._scalp_orders = 0
         self.mode = current_mode()
         self._last_sync = None
@@ -387,6 +399,10 @@ class SwingBot:
         best_bid = (bids[0][0] if bids else None) or q["best_bid"]
         best_ask = (asks[0][0] if asks else None) or q["best_ask"]
         self._bids, self._asks = bids, asks
+        self._ltp = ltp
+        bq = sum(l[1] or 0 for l in bids[:5])
+        aq = sum(l[1] or 0 for l in asks[:5])
+        self._ratio = bq / aq if aq else 0.0
         stale = self._tick_age(body, now)
         if stale is not None and stale > p["max_quote_age_sec"]:
             set_state("heartbeat", {**(get_state("heartbeat") or {}), "ts": ts, "ltp": ltp, "mode": mode,
@@ -412,6 +428,7 @@ class SwingBot:
             vwap = float(item.get("averageTradedPrice") or 0) or None
         except (AttributeError, TypeError, ValueError, IndexError):
             pass
+        self._vwap = vwap
         info = {"ts": ts, "ltp": ltp, "bid": best_bid, "ask": best_ask, "rsi": rsi, "volume": q["volume"],
                 "bids": bids[:5], "asks": asks[:5], "prev_close": self.prev_close, "vwap": vwap, "mode": mode,
                 "walls": {s: [{"price": k, "qty": v["qty"], "age": int((now - v["first"]).total_seconds()),
@@ -530,11 +547,38 @@ class SwingBot:
         self._seq += 1
         return "SBC" + hashlib.sha1(f"{ts}|{side}|{kind}|{self._seq}|{time.time_ns()}".encode()).hexdigest()[:12].upper()
 
-    def _place(self, ts, side, qty, limit, kind, meta, lot_id=None, p=None):
-        """Create one limit order. Returns (order_id, None) or (None, reason)."""
+    def _walk(self, levels, qty):
+        """Average price for `qty` taken from the book (best first); None if the book is empty."""
+        left, cost = qty, 0.0
+        for lv in levels or []:
+            if not lv or not lv[0]:
+                continue
+            take = min(left, int(lv[1] or 0))
+            cost += take * lv[0]
+            left -= take
+            if left <= 0:
+                break
+        if left > 0:
+            last = next((lv[0] for lv in reversed(levels or []) if lv and lv[0]), None)
+            if last is None:
+                return None
+            cost += left * last
+        return round(cost / qty, 4)
+
+    def _place(self, ts, side, qty, limit, kind, meta, lot_id=None, p=None, market=False):
+        """Create one order: a LIMIT at `limit`, or a MARKET order (`limit` = reference price).
+        Returns (order_id, None) or (None, reason)."""
         p = p or params()
         mode = self.mode
         qty = int(qty)
+        if side == "BUY":
+            since = (self.now_fn() - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+            bought = db.scalar("SELECT COALESCE(SUM(qty),0) FROM swing_orders WHERE mode=? AND side='BUY' "
+                               "AND ts >= ? AND status NOT IN ('REJECTED')", (mode, since)) or 0
+            qty = min(qty, int(p["max_qty_per_min"]) - int(bought))
+            if qty < 1:
+                return None, f"max {int(p['max_qty_per_min']):,} shares/min reached"
+        meta = {**meta, "market": bool(market)}
         if mode == "LIVE":
             if get_state("halted", False):
                 return None, "LIVE orders halted (Cancel all) – press Resume"
@@ -563,11 +607,22 @@ class SwingBot:
                        lot_id, kind, tag))
             oid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
         if mode != "LIVE":
+            if market:                                   # paper market order: fills now, walking the book
+                o = db.row("SELECT * FROM swing_orders WHERE id=?", (oid,))
+                px = self._walk(self._asks if side == "BUY" else self._bids, qty) or limit
+                if side == "BUY":
+                    self._fill_buy(o, ts, p, px=px)
+                else:
+                    self._fill_sell(o, px, ts, p)
             return oid, None
         payload = self.broker.build_order(instrument_id=p["instrument_id"], exchange=p["exchange"], side=side,
                                           quantity=qty, product="DELIVERY", tag=tag)
-        payload[0]["orderType"] = "LIMIT"
-        payload[0]["price"] = f"{limit:.2f}"
+        if market:
+            if p.get("market_protection_pct"):
+                payload[0]["marketProtectionPercent"] = float(p["market_protection_pct"])
+        else:
+            payload[0]["orderType"] = "LIMIT"
+            payload[0]["price"] = f"{limit:.2f}"
         res = self.broker.place_order(payload)
         out = res.get("outcome")
         msg = (res.get("message") or "")[:300]
@@ -580,9 +635,11 @@ class SwingBot:
             else:
                 c.execute("UPDATE swing_orders SET status='REJECTED', done_at=?, message=? WHERE id=?", (ts, msg, oid))
         if out not in ("ACCEPTED", "UNKNOWN"):
-            event("REJECT", f"LIVE {kind} {side} {qty} @ {limit:.2f} not placed: {msg or out}", ts)
+            event("REJECT", f"LIVE {kind} {side} {qty} {'MARKET' if market else '@ %.2f' % limit} not placed: "
+                            f"{msg or out}", ts)
             return None, f"IIFL {str(out).lower()}: {msg[:80]}"
-        event("ORDER", f"LIVE {kind} {side} {qty} @ {limit:.2f} sent to IIFL"
+        event("ORDER", f"LIVE {kind} {side} {qty} " + (f"MARKET (≈₹{limit:.2f})" if market else f"@ {limit:.2f}")
+                       + " sent to IIFL"
                        + (" (no reply – checking order book)" if out == "UNKNOWN" else ""), ts)
         return oid, None
 
@@ -600,35 +657,59 @@ class SwingBot:
                                    cash=s["cash"], capital=p["capital"], qty=qty,
                                    killed=bool(get_state("paused", False)))
 
+    def _buy(self, now, ts, kind, best_bid, rsi, rsi_p, p, meta, fixed_qty, gap_pct=None, wall_price=None):
+        """One buy for any signal. Instant (MARKET) or limit at the bid; size picked by
+        signal strength (smart qty) or fixed. Returns None or the reason it was skipped."""
+        best_ask = self._asks[0][0] if self._asks else None
+        instant = bool(p.get("instant_orders")) and best_ask is not None
+        if instant and best_bid and (best_ask - best_bid) / best_bid * 100 > p["max_spread_pct"]:
+            return f"spread {best_bid}/{best_ask} wider than {p['max_spread_pct']}%"
+        ref = best_ask if instant else (wall_price or best_bid)
+        strength = None
+        if p.get("smart_qty"):
+            strength = sr.signal_strength(p, ratio=self._ratio, rsi=rsi, rsi_prev=rsi_p,
+                                          vol_x=self.minutes.vol_ratio(), ltp=self._ltp, vwap=self._vwap, kind=kind)
+            qty, note = sr.smart_qty(p, strength, self._asks if instant else None, ref)
+            if qty < 1:
+                return note
+        else:
+            qty, note = int(fixed_qty), "fixed qty"
+        if kind == "WALLHIT":       # ignores RSI / VWAP / floor / day-fall / gap
+            if get_state("paused", False):
+                return "paused"
+            if now.strftime("%H:%M") > p["last_buy_time"]:
+                return "after last buy time"
+            s = summary(ref, self.mode)
+            if s["invested"] + qty * ref > p["capital"]:
+                return "capital fully used"
+            if qty * ref * 1.003 > s["cash"]:
+                return "not enough cash"
+        else:
+            why = self._common_block(now, best_bid, rsi, qty, p, gap_pct=gap_pct)
+            if why:
+                return why
+        oid, why = self._place(ts, "BUY", qty, ref, kind,
+                               {**meta, "rsi": rsi, "strength": strength, **self._queue(ref, "ASK" if instant else "BID")},
+                               p=p, market=instant)
+        if oid and self.mode != "LIVE" and (kind != "SCALP" or self._scalp_orders < 3 or self._scalp_orders % 50 == 0):
+            event("ORDER", f"PAPER {kind} BUY {qty} {'MARKET ≈' if instant else '@ '}{ref} ({note})", ts)
+        return why
+
     def _try_buy(self, now, ts, best_bid, rsi, rsi_p, p):
         if active_orders(self.mode, side="BUY", kind="WALL"):
             return "a wall buy order is already open"
-        qty = sr.order_qty(p, rsi is not None and rsi_p is not None and rsi > rsi_p,
-                           self.minutes.vol_high(p["sw_vol_high_x"]))
-        why = self._common_block(now, best_bid, rsi, qty, p)
-        if why:
-            return why
-        oid, why = self._place(ts, "BUY", qty, best_bid, "WALL", {"rsi": rsi, **self._queue(best_bid, "BID")}, p=p)
-        if oid and self.mode != "LIVE":
-            event("ORDER", f"PAPER WALL BUY {qty} @ {best_bid} (limit at best bid, RSI {rsi and round(rsi)})", ts)
-        return why
+        fixed = sr.order_qty(p, rsi is not None and rsi_p is not None and rsi > rsi_p,
+                             self.minutes.vol_high(p["sw_vol_high_x"]))
+        return self._buy(now, ts, "WALL", best_bid, rsi, rsi_p, p, {}, fixed)
 
     def _try_wallhit(self, now, ts, price, executed, p):
-        """A bid wall really traded: one buy at that price, ignoring RSI / VWAP / floor /
-        day-fall / re-buy gap. Only pause, buy time, capital, cash and LIVE limits apply."""
-        qty = int(p["wh_qty"]) if p.get("wh_qty") else int(p["sc_qty"] * p["wh_mult"])
-        if get_state("paused", False):
-            return "paused"
-        if now.strftime("%H:%M") > p["last_buy_time"]:
-            return "after last buy time"
-        s = summary(price, self.mode)
-        if s["invested"] + qty * price > p["capital"]:
-            return "capital fully used"
-        if qty * price * 1.003 > s["cash"]:
-            return "not enough cash"
-        oid, why = self._place(ts, "BUY", qty, price, "WALLHIT", {"executed": executed, **self._queue(price, "BID")},
-                               p=p)
-        event("WALL_TRADED", f"Bid wall @ {price}: {executed:,} shares executed → {self.mode} buy {qty} @ {price}"
+        """A bid wall really traded: one buy, ignoring RSI / VWAP / floor / day-fall / re-buy
+        gap. Only pause, buy time, capital, cash, per-minute and LIVE limits apply."""
+        fixed = int(p["wh_qty"]) if p.get("wh_qty") else int(p["sc_qty"] * p["wh_mult"])
+        best_bid = self._bids[0][0] if self._bids else price
+        why = self._buy(now, ts, "WALLHIT", best_bid, self.minutes.rsi(), self.minutes.rsi_prev(), p,
+                        {"executed": executed}, fixed, wall_price=price)
+        event("WALL_TRADED", f"Bid wall @ {price}: {executed:,} shares executed → {self.mode} buy"
                              + (f" – not placed: {why}" if why else ""), ts)
         return why
 
@@ -637,17 +718,11 @@ class SwingBot:
             return None                                    # pacing, not a block
         if len(active_orders(self.mode, side="BUY", kind="SCALP")) >= p["sc_max_open_orders"]:
             return None
-        why = self._common_block(now, best_bid, rsi, int(p["sc_qty"]), p, gap_pct=p["sc_rebuy_gap_pct"])
-        if why:
-            return why
-        self.last_scalp = now
-        oid, why = self._place(ts, "BUY", int(p["sc_qty"]), best_bid, "SCALP",
-                               {"rsi": rsi, "kind": "SCALP", **self._queue(best_bid, "BID")}, p=p)
-        if oid:
+        why = self._buy(now, ts, "SCALP", best_bid, rsi, self.minutes.rsi_prev(), p, {"kind": "SCALP"},
+                        int(p["sc_qty"]), gap_pct=p["sc_rebuy_gap_pct"])
+        if why is None:
+            self.last_scalp = now
             self._scalp_orders += 1
-            if self.mode != "LIVE" and (self._scalp_orders <= 3 or self._scalp_orders % 50 == 0):
-                event("ORDER", f"PAPER SCALP BUY {int(p['sc_qty'])} @ {best_bid} ({detail}) "
-                               f"[{self._scalp_orders} scalp orders today]", ts)
         return why
 
     # ---- exits
@@ -689,8 +764,15 @@ class SwingBot:
             for o in active_orders("LIVE", side="SELL", lot_id=lot_id):
                 self._cancel_live(o, ts)
             return
-        kind = (db.row("SELECT kind FROM swing_lots WHERE id=?", (lot_id,)) or {}).get("kind", "WALL")
-        self._place(ts, "SELL", qty, price, kind, {"why": why, **self._queue(price, side_book)}, lot_id=lot_id, p=p)
+        lot = db.row("SELECT * FROM swing_lots WHERE id=?", (lot_id,)) or {}
+        instant = bool(p.get("instant_orders")) and bool(self._bids)
+        if instant:
+            got = self._walk(self._bids, qty)
+            if got is None or got < lot.get("entry", 0):
+                return                                    # would sell below cost: keep the lot
+            price = self._bids[0][0]
+        self._place(ts, "SELL", qty, price, lot.get("kind", "WALL"), {"why": why, **self._queue(price, side_book)},
+                    lot_id=lot_id, p=p, market=instant)
         if why == "SELL_WALL":
             event("ORDER", f"PAPER SELL {qty} of lot #{lot_id} @ {price} (sell wall)", ts)
 
@@ -874,13 +956,17 @@ class SwingBot:
                     intent = json.loads(l["exit_intent"])
                 except (TypeError, ValueError):
                     intent = None
+            market = False
             if intent:
                 qty, price, why = min(int(intent["qty"]), l["open_qty"]), float(intent["price"]), intent["why"]
-                if price < l["entry"]:
+                bid = self._bids[0][0] if self._bids else None
+                if p.get("instant_orders") and bid and bid >= l["entry"] * (1 + p["sw_min_profit_pct"] / 100):
+                    market, price = True, bid             # sell now at the market
+                elif price < l["entry"] or (p.get("instant_orders") and not market):
                     qty, price, why = l["open_qty"], l["target"], "TARGET"
             else:
                 qty, price, why = l["open_qty"], l["target"], "TARGET"
-            oid, err = self._place(ts, "SELL", qty, price, l["kind"], {"why": why}, lot_id=l["id"], p=p)
+            oid, err = self._place(ts, "SELL", qty, price, l["kind"], {"why": why}, lot_id=l["id"], p=p, market=market)
             if err:
                 # keep the exit intent: it is retried next second. Sells never block buys.
                 self.sell_note = f"{len(todo)} lot(s) waiting for a sell order ({err})"

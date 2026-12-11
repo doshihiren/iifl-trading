@@ -55,6 +55,13 @@ DEFAULTS = {
     "sc_rebuy_gap_pct": 0.2,       # no scalp buy within this % BELOW the last buy
     "sc_need_rsi_rising": 1,
     "sc_need_above_vwap": 1,
+    # ---- instant orders + smart quantity (11 Dec 2026)
+    "instant_orders": 1,           # 1 = buys / RSI exits / sell-wall exits go as MARKET orders (fill at once)
+    "max_spread_pct": 0.3,         # no instant buy when the ask is more than this % above the bid
+    "smart_qty": 1,                # 1 = the bot picks each buy's size between qty_min and qty_max
+    "qty_min": 10,
+    "qty_max": 200,
+    "max_qty_per_min": 1000,       # shares bought per minute, all signals together
 }
 
 
@@ -134,3 +141,49 @@ def scalp_signal(p, bids, asks, ltp, vwap, rsi, rsi_prev):
     if p.get("sc_need_above_vwap") and not (vwap and ltp > vwap):
         return False, f"bid/ask {ratio:.1f}x but price not above VWAP"
     return True, f"bid/ask {ratio:.1f}x"
+
+
+def _clip(x):
+    return max(0.0, min(1.0, x))
+
+
+def signal_strength(p, *, ratio, rsi, rsi_prev, vol_x, ltp, vwap, kind="SCALP"):
+    """0..1 – how good this buy looks right now. Parts:
+      book      35%  top-5 bid/ask ratio: at the scalp minimum (2x) = 0, 4x the minimum (8x) = 1
+      momentum  20%  RSI rising in the 40–65 sweet spot = 1, rising up to 72 = 0.5, else low
+      volume    20%  last minute vs 20-minute average: 1x = 0, 3x = 1
+      price     25%  at or below VWAP = 1, 1% above VWAP = 0 (cheaper = better)
+    A confirmed 2 L wall counts at least 0.6, a 2 L wall that really traded at least 0.85."""
+    base = p.get("sc_imbalance_x", 2.0) or 2.0
+    book = _clip(((ratio or 0) - base) / (3 * base))
+    if rsi is None or rsi_prev is None:
+        mom = 0.3
+    elif rsi > rsi_prev:
+        mom = 1.0 if 40 <= rsi <= 65 else 0.5 if rsi <= 72 else 0.1
+    else:
+        mom = 0.2
+    vol = _clip(((vol_x or 0) - 1) / 2)
+    price = _clip(1 - (ltp - vwap) / vwap * 100) if (vwap and ltp) else 0.5
+    s = 0.35 * book + 0.2 * mom + 0.2 * vol + 0.25 * price
+    if kind == "WALL":
+        s = max(s, 0.6)
+    elif kind == "WALLHIT":
+        s = max(s, 0.85)
+    return round(_clip(s), 3)
+
+
+def smart_qty(p, strength, asks, ref_px):
+    """Size between qty_min and qty_max by strength, never more than the shares
+    on offer within max_spread_pct of ref_px (so a market order cannot run up the book).
+    Returns (qty, note); qty 0 = do not buy."""
+    lo, hi = int(p["qty_min"]), int(p["qty_max"])
+    want = int(round(lo + (hi - lo) * strength))
+    note = f"strength {strength:.2f} → {want}"
+    if asks:
+        ceiling = ref_px * (1 + p["max_spread_pct"] / 100)
+        offered = sum(int(q or 0) for px, q, *_ in asks if px and px <= ceiling + 1e-9)
+        if offered < want:
+            want, note = offered, f"{note}, only {offered} offered near ₹{ref_px:.2f}"
+        if want < lo:
+            return 0, f"only {offered} shares offered within {p['max_spread_pct']}% – below min {lo}"
+    return want, note

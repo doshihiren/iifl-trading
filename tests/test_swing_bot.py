@@ -17,6 +17,11 @@ import db  # noqa: E402
 import swing_bot as sb  # noqa: E402
 from swing_bot import IST  # noqa: E402
 
+# The older tests below check the LIMIT-order / fixed-size path (still selectable in
+# Settings). Instant MARKET orders + smart quantity are tested in TestInstantSmart.
+sb.BOT_DEFAULTS["instant_orders"] = 0
+sb.BOT_DEFAULTS["smart_qty"] = 0
+
 
 def quote(ltp, vol, bids, asks):
     return {"status": "Ok", "result": [{"ltp": ltp, "volume": vol,
@@ -657,3 +662,85 @@ class TestLiveRateLimits(TestLive):
         self.assertEqual(len(self.iifl.sent), 1)                      # sell budget 1/min: the target waits
         self.q(66.4, [(66.4, 100)], [(66.45, 100)])
         self.assertEqual(len(self.iifl.sent), 1)
+
+
+class TestInstantSmart(TestLive):
+    """11 Dec 2026: buys go as MARKET orders; the bot picks the size between min and max."""
+
+    # limit-order tests inherited from TestLive do not apply in instant mode
+    test_scalp_sends_real_limit_order_then_target = None
+    test_rsi_exit_cancels_target_then_sells_at_bid = None
+
+    def setUp(self):
+        super().setUp()
+        sb.set_state("params", {"live_sync_sec": 0, "instant_orders": 1, "smart_qty": 1, "qty_min": 10,
+                                "qty_max": 200, "live_max_qty_per_order": 500, "live_max_capital": 1_000_000})
+
+    def test_live_scalp_is_market_order_sized_by_strength(self):
+        self.q(66.52, [(66.50, 60000)], [(66.52, 5000), (66.53, 5000)])   # 6x book, at/below VWAP? (VWAP 65)
+        o = self.iifl.sent[0]
+        self.assertEqual((o["transactionType"], o["orderType"]), ("BUY", "MARKET"))
+        self.assertNotIn("price", o)
+        self.assertTrue(10 <= int(o["quantity"]) <= 200)
+
+    def test_strong_signal_buys_more_than_weak(self):
+        import swing_rules as r
+        p = sb.params()
+        weak = r.signal_strength(p, ratio=2.1, rsi=50, rsi_prev=51, vol_x=1, ltp=66.6, vwap=66.0)
+        strong = r.signal_strength(p, ratio=9, rsi=55, rsi_prev=50, vol_x=3, ltp=66.0, vwap=66.0)
+        self.assertLess(weak, 0.2)
+        self.assertGreater(strong, 0.95)
+        asks = [[66.5, 10000, 1]]
+        self.assertEqual(r.smart_qty(p, weak, asks, 66.5)[0], 10 + round(190 * weak))
+        self.assertEqual(r.smart_qty(p, strong, asks, 66.5)[0], 10 + round(190 * strong))
+        self.assertGreaterEqual(r.signal_strength(p, ratio=0, rsi=None, rsi_prev=None, vol_x=0, ltp=67, vwap=66,
+                                                  kind="WALLHIT"), 0.85)
+
+    def test_never_takes_more_than_offered_near_price(self):
+        import swing_rules as r
+        p = sb.params()
+        qty, note = r.smart_qty(p, 1.0, [[66.5, 40, 1], [67.5, 9000, 1]], 66.5)   # 2nd level is 1.5% away
+        self.assertEqual(qty, 40)
+        qty, note = r.smart_qty(p, 1.0, [[66.5, 5, 1]], 66.5)
+        self.assertEqual(qty, 0)
+        self.assertIn("below min", note)
+
+    def test_max_shares_per_minute(self):
+        sb.set_state("params", {**sb.get_state("params"), "max_qty_per_min": 25, "qty_min": 10, "qty_max": 10,
+                                "sc_max_open_orders": 10})
+        for _ in range(6):
+            self.q(66.52, [(66.50, 60000)], [(66.52, 5000)])
+        self.assertEqual(sum(int(o["quantity"]) for o in self.iifl.sent if o["transactionType"] == "BUY"), 25)
+        self.assertIn("shares/min", sb.get_state("heartbeat")["block"])
+
+    def test_wide_spread_blocks_instant_buy(self):
+        self.q(66.52, [(66.50, 60000)], [(66.90, 5000)])
+        self.assertEqual(self.iifl.sent, [])
+        self.assertIn("spread", sb.get_state("heartbeat")["block"])
+
+    def test_rsi_exit_is_market_sell_and_never_below_cost(self):
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind) "
+                      "VALUES('LIVE',10,10,66.0,66.66,'2026-11-30 09:30:00','SCALP')")
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind) "
+                      "VALUES('LIVE',10,10,67.0,67.67,'2026-11-30 09:30:00','SCALP')")
+        sb.set_state("params", {**sb.get_state("params"), "sc_enabled": 0})
+        self.q(66.3, [(66.3, 100)], [(66.35, 100)])                     # both targets rest at IIFL
+        self.bot.minutes.closes = [60 + i * 0.1 for i in range(60)]     # RSI 100
+        self.q(66.4, [(66.4, 100)], [(66.45, 100)])                     # cancel lot-1 target
+        self.bot.minutes.closes = [60 + i * 0.1 for i in range(60)]
+        self.q(66.4, [(66.4, 100)], [(66.45, 100)])
+        mkt = [o for o in self.iifl.sent if o["orderType"] == "MARKET"]
+        self.assertEqual(len(mkt), 1)
+        self.assertEqual((mkt[0]["transactionType"], mkt[0]["quantity"]), ("SELL", "10"))
+        lot2 = db.row("SELECT * FROM swing_lots WHERE entry=67.0")
+        self.assertEqual(lot2["open_qty"], 10)                          # below cost: kept, target stays
+
+    def test_paper_market_buy_fills_at_once(self):
+        import config
+        config.LIVE_TRADING = False                                    # -> PAPER
+        self.q(66.52, [(66.50, 60000)], [(66.52, 5000)])
+        lots = sb.open_lots("PAPER")
+        self.assertEqual(len(lots), 1)
+        self.assertAlmostEqual(lots[0]["entry"], 66.52)
+        self.assertEqual(sb.active_orders("PAPER"), [])
