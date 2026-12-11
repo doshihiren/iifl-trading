@@ -21,6 +21,7 @@ from swing_bot import IST  # noqa: E402
 # Settings). Instant MARKET orders + smart quantity are tested in TestInstantSmart.
 sb.BOT_DEFAULTS["instant_orders"] = 0
 sb.BOT_DEFAULTS["smart_qty"] = 0
+sb.BOT_DEFAULTS["resting_targets"] = 1
 
 
 def quote(ltp, vol, bids, asks):
@@ -744,3 +745,36 @@ class TestInstantSmart(TestLive):
         self.assertEqual(len(lots), 1)
         self.assertAlmostEqual(lots[0]["entry"], 66.52)
         self.assertEqual(sb.active_orders("PAPER"), [])
+
+
+class TestNoPendingTargets(TestLive):
+    """11 Dec 2026: no target orders wait at IIFL; the bot sells at market when the bid reaches target."""
+    test_scalp_sends_real_limit_order_then_target = None
+    test_rsi_exit_cancels_target_then_sells_at_bid = None
+    test_old_day_orders_expire_and_targets_return = None
+    test_live_limits = None
+    test_unfilled_buy_cancelled_at_iifl = None
+
+    def setUp(self):
+        super().setUp()
+        sb.set_state("params", {"live_sync_sec": 0, "instant_orders": 1, "resting_targets": 0, "sc_enabled": 0})
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_lots(mode, qty, open_qty, entry, target, opened_at, kind) "
+                      "VALUES('LIVE',10,10,66.0,66.66,'2026-11-30 09:30:00','SCALP')")
+
+    def test_nothing_pending_until_target_then_market_sell(self):
+        self.q(66.3, [(66.3, 500)], [(66.35, 500)])
+        self.assertEqual(self.iifl.sent, [])                       # no pending target order
+        self.q(66.66, [(66.66, 500)], [(66.7, 500)])
+        o = self.iifl.sent[-1]
+        self.assertEqual((o["transactionType"], o["orderType"], o["quantity"]), ("SELL", "MARKET", "10"))
+
+    def test_old_resting_targets_are_cancelled(self):
+        with db.tx() as c:
+            c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status, lot_id, kind, broker_order_id) "
+                      "VALUES('LIVE','2026-11-30 09:59:00','SELL',10,66.66,?,'OPEN',"
+                      "(SELECT MAX(id) FROM swing_lots),'SCALP','OLDT')", (json.dumps({"why": "TARGET"}),))
+        self.iifl.book["OLDT"] = {"broker_order_id": "OLDT", "tag": None, "status": "OPEN", "filled_qty": 0,
+                                  "avg_price": None, "quantity": 10, "side": "SELL", "reject_reason": "", "raw_status": "open"}
+        self.q(66.3, [(66.3, 500)], [(66.35, 500)])
+        self.assertIn("OLDT", self.iifl.cancelled)

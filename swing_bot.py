@@ -73,7 +73,9 @@ BOT_DEFAULTS = {
     "live_max_orders_per_sec": 5,         # all LIVE orders, any side (well under SEBI's 10/sec)
     "live_sync_sec": 2.0,
     "live_recon_sec": 60,
-    "market_protection_pct": 0.0,  # sent as marketProtectionPercent on MARKET orders if > 0 (IIFL/SEBI)
+    "market_protection_pct": 0.0,
+    "resting_targets": 0,          # 0 = no pending target orders at IIFL: the bot sells at MARKET when
+                                   #     the bid reaches a lot's target; 1 = target rests as a sell LIMIT  # sent as marketProtectionPercent on MARKET orders if > 0 (IIFL/SEBI)
 }
 
 SCHEMA = """
@@ -944,11 +946,22 @@ class SwingBot:
         """Every open LIVE lot keeps exactly one resting SELL limit at IIFL: its exit
         intent (RSI / sell wall) if set, else its target. Nothing is placed while an
         order for the lot (its buy, or a sell) is still working."""
+        if not p.get("resting_targets"):
+            # clear any target limits still pending at IIFL (e.g. from before this setting)
+            for o in active_orders("LIVE", side="SELL"):
+                m = _meta(o)
+                if m.get("why") == "TARGET" and not m.get("market"):
+                    self._cancel_live(o, ts)
         busy = {o["lot_id"] for o in active_orders("LIVE") if o["lot_id"]}
         todo = [l for l in open_lots("LIVE") if l["id"] not in busy]
+        if not p.get("resting_targets"):
+            bid = self._bids[0][0] if self._bids else None
+            # only lots with an exit intent, or whose target the bid has reached, need an order now
+            todo = [l for l in todo if l["exit_intent"] or (bid and bid >= l["target"] - 1e-6)]
         # RSI / sell-wall exits first, then targets nearest the price (most likely to fill)
         todo.sort(key=lambda l: (0 if l["exit_intent"] else 1, l["target"]))
-        self.sell_note = f"{len(todo)} lot(s) waiting for a target order" if todo else None
+        self.sell_note = (f"{len(todo)} lot(s) waiting for a target order" if p.get("resting_targets")
+                          else f"{len(todo)} lot(s) at target – selling at market") if todo else None
         for l in todo:
             intent = None
             if l["exit_intent"]:
@@ -966,6 +979,12 @@ class SwingBot:
                     qty, price, why = l["open_qty"], l["target"], "TARGET"
             else:
                 qty, price, why = l["open_qty"], l["target"], "TARGET"
+            if why == "TARGET" and not p.get("resting_targets"):
+                bid = self._bids[0][0] if self._bids else None
+                got = self._walk(self._bids, qty)
+                if not bid or bid < l["target"] - 1e-6 or got is None or got < l["entry"]:
+                    continue                                # not there yet: nothing pending at IIFL
+                market, price = True, bid
             oid, err = self._place(ts, "SELL", qty, price, l["kind"], {"why": why}, lot_id=l["id"], p=p, market=market)
             if err:
                 # keep the exit intent: it is retried next second. Sells never block buys.

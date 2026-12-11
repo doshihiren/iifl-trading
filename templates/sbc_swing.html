@@ -106,7 +106,7 @@ const n = v => v == null ? '–' : Number(v).toLocaleString('en-IN');
 const LABELS = {
   qty_min: '★ Min shares per buy', qty_max: '★ Max shares per buy', max_qty_per_min: '★ Max shares bought per minute',
   smart_qty: 'Bot decides size (1) / fixed (0)', instant_orders: 'Instant MARKET orders (1) / limit at bid (0)',
-  max_spread_pct: 'Instant: skip if ask > bid by %', market_protection_pct: 'Market protection % (0 = not sent)',
+  max_spread_pct: 'Instant: skip if ask > bid by %', resting_targets: 'Targets wait at IIFL (1) / bot sells at market (0)', market_protection_pct: 'Market protection % (0 = not sent)',
   capital: 'Capital ₹', sw_underwater_cap: 'Underwater cap ₹', sw_floor_price: 'Floor price ₹ (no buys below)',
   sw_wall_qty: 'Wall = single level ≥ qty', sw_wall_hold_sec: 'Wall must stay (s)', sw_wall_confirm_qty: 'Traded since wall ≥ (shares)',
   sw_qty_strong: 'Qty: wall + RSI rising + high vol', sw_qty_mid: 'Qty: wall + one', sw_qty_base: 'Qty: wall only',
