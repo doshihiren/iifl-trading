@@ -35,20 +35,19 @@ cd "$BETA"
 echo "== 4. Install Alpha worker unit =="
 install -m 644 "$BETA/deploy/iifl-alpha-worker.service" /etc/systemd/system/iifl-alpha-worker.service
 
-# Beta dashboard: only if its current executable is missing, point it at the Alpha venv.
-WEB_EXEC=$(systemctl show -p ExecStart --value iifl-alpha-beta.service 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p')
-echo "  iifl-alpha-beta executable: ${WEB_EXEC:-<unknown>}"
-if [ -n "${WEB_EXEC:-}" ] && [ ! -e "$WEB_EXEC" ]; then
-  echo "  executable missing -> adding drop-in using Alpha venv gunicorn on 127.0.0.1:5016"
-  mkdir -p /etc/systemd/system/iifl-alpha-beta.service.d
-  cat > /etc/systemd/system/iifl-alpha-beta.service.d/alpha-venv.conf <<EOF
+# Beta dashboard: always run it from the Alpha venv. The production venv's
+# python is missing, so /root/iifl/venv/bin/gunicorn's shebang fails (203/EXEC).
+WSGI=app:app
+[ -f "$BETA/alpha_wsgi.py" ] && WSGI=alpha_wsgi:app
+echo "  iifl-alpha-beta -> $VENV/bin/gunicorn $WSGI on 127.0.0.1:5016"
+mkdir -p /etc/systemd/system/iifl-alpha-beta.service.d
+cat > /etc/systemd/system/iifl-alpha-beta.service.d/alpha-venv.conf <<EOF
 [Service]
 WorkingDirectory=$BETA
 Environment=IIFL_ENV_FILE=/root/iifl/.env
 Environment=ALPHA_PAPER_DB=$RUNTIME/alpha-paper.sqlite3
 ExecStart=
-ExecStart=$VENV/bin/gunicorn --workers 1 --threads 4 --bind 127.0.0.1:5016 --timeout 120 --access-logfile - app:app
+ExecStart=$VENV/bin/gunicorn --workers 1 --threads 4 --bind 127.0.0.1:5016 --timeout 120 --access-logfile - $WSGI
 EOF
-fi
 systemctl daemon-reload
 echo "== Setup done. Production services were not touched. =="
