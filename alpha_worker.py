@@ -1,0 +1,80 @@
+"""Long-running IIFL market-data -> isolated paper ledger. NO broker order calls."""
+import argparse
+import logging
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from zoneinfo import ZoneInfo
+import alpha_paper
+
+log=logging.getLogger("alpha.worker")
+IST=ZoneInfo("Asia/Kolkata")
+
+
+def fetch(symbol):
+    from instruments import find_instrument
+    from market_data import market_quote, market_depth
+    from svie_data import parse_quote, find_depth
+    from market_calendar import parse_quote_time
+    try:
+        inst=find_instrument(symbol,exchange="NSEEQ")
+        status,body=market_quote(inst["instrumentId"],exchange="NSEEQ")
+        if status!=200 or not isinstance(body,dict):return symbol,None
+        q=parse_quote(body)
+        if not all(q.get(k) for k in ("best_bid","best_ask","best_bid_qty","best_ask_qty")):
+            ds,depth=market_depth(inst["instrumentId"],exchange="NSEEQ")
+            if ds==200:
+                bids,asks=find_depth(depth)
+                if bids and asks:
+                    q.update(best_bid=bids[0][0],best_bid_qty=bids[0][1],best_ask=asks[0][0],best_ask_qty=asks[0][1])
+        res=body.get("result")
+        item=res[0] if isinstance(res,list) and res and isinstance(res[0],dict) else res if isinstance(res,dict) else {}
+        for key in ("exchangeTime","exchangeTimestamp","lastTradedTime","lastTradeTime","lastTradedTimestamp","quoteTime","timestamp","ltt"):
+            when=parse_quote_time(item.get(key))
+            if when:
+                q["quote_ts"]=when.timestamp()
+                break
+        # An explicit but unparseable exchange timestamp is not accepted; observed volume gate otherwise.
+        return symbol,q
+    except Exception as exc:
+        log.warning("%s quote unavailable (%s)",symbol,type(exc).__name__)
+        return symbol,None
+
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("--db",default="/root/iifl-alpha-runtime/alpha-paper.sqlite3")
+    p.add_argument("--arm",action="store_true")
+    p.add_argument("--once",action="store_true")
+    args=p.parse_args()
+    os.environ["LIVE_TRADING"]="false"
+    os.environ["IIFL_TRADING_IP_AUTHORIZED"]="false"
+    from networking import force_ipv6
+    force_ipv6()
+    import market_calendar
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
+    if args.arm:
+        alpha_paper.access(args.db,lambda s: alpha_paper.action(s,"start",{}))
+        print("Local paper ledger armed; no real orders.")
+        return
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        while True:
+            active=False
+            try:
+                now=datetime.now(IST)
+                active=market_calendar.market_open(now)
+                quotes=dict(pool.map(fetch,alpha_paper.UNIVERSE)) if active else {}
+                now=datetime.now(IST)
+                active=active and market_calendar.market_open(now)
+                state=alpha_paper.access(args.db,lambda s:alpha_paper.cycle(s,quotes,now,active,market_calendar.calendar_known(now.date())))
+                log.info("%s | armed=%s | open=%s | closed=%s | equity=%.2f",state["worker_status"],state["running"],len(state["positions"]),len(state["closed"]),state["equity"])
+            except Exception as exc:
+                log.error("Worker cycle failed (%s)",type(exc).__name__)
+                if args.once:raise
+            if args.once:return
+            time.sleep(20 if active else 30)
+
+
+if __name__=="__main__":
+    main()
