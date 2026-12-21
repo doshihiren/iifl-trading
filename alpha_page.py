@@ -21,7 +21,8 @@ def _db():
 
 
 def _paper_db():
-    return str(Path(_db()).with_name("alpha-paper.sqlite3"))
+    # Must be the same file the worker writes (see alpha_worker.PAPER_DB).
+    return os.getenv("ALPHA_PAPER_DB", "/root/iifl-alpha-runtime/alpha-paper.sqlite3")
 
 
 def _error(message, code=400):

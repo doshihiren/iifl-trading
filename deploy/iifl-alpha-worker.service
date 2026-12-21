@@ -1,0 +1,26 @@
+[Unit]
+Description=Awelion Alpha paper-trading worker (local ledger only, no broker orders)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=root
+WorkingDirectory=/root/iifl-alpha-beta
+Environment=PYTHONUNBUFFERED=1
+# Read the existing IIFL login/.env (read-only use: quotes only).
+Environment=IIFL_ENV_FILE=/root/iifl/.env
+# Paper ledger shared with the Alpha dashboard.
+Environment=ALPHA_PAPER_DB=/root/iifl-alpha-runtime/alpha-paper.sqlite3
+# Keep Alpha's caches/DB out of the production data folder.
+Environment=BOT_DB_FILE=/root/iifl-alpha-runtime/data/alpha-runtime.db
+# Belt and braces: real-money execution stays off for this process.
+Environment=LIVE_TRADING=false
+Environment=IIFL_TRADING_IP_AUTHORIZED=false
+# Dedicated Alpha virtualenv; production /root/iifl/venv is never touched.
+ExecStart=/root/iifl-alpha-runtime/venv/bin/python /root/iifl-alpha-beta/alpha_worker.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

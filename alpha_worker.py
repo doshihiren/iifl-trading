@@ -10,6 +10,8 @@ import alpha_paper
 
 log=logging.getLogger("alpha.worker")
 IST=ZoneInfo("Asia/Kolkata")
+# Shared with alpha_page._paper_db(): dashboard and worker must use one ledger file.
+PAPER_DB=os.getenv("ALPHA_PAPER_DB","/root/iifl-alpha-runtime/alpha-paper.sqlite3")
 
 
 def fetch(symbol):
@@ -44,7 +46,7 @@ def fetch(symbol):
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("--db",default="/root/iifl-alpha-runtime/alpha-paper.sqlite3")
+    p.add_argument("--db",default=PAPER_DB)
     p.add_argument("--arm",action="store_true")
     p.add_argument("--once",action="store_true")
     args=p.parse_args()
