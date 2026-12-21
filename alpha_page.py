@@ -9,6 +9,7 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request, send_from_directory, session
 
 import alpha_engine
+import alpha_paper
 import config
 
 bp = Blueprint("alpha", __name__, url_prefix="/iifl")
@@ -17,6 +18,10 @@ ROOT = Path(__file__).resolve().parent
 
 def _db():
     return os.path.join(config.DATA_DIR, "alpha-demo.sqlite3")
+
+
+def _paper_db():
+    return str(Path(_db()).with_name("alpha-paper.sqlite3"))
 
 
 def _error(message, code=400):
@@ -50,7 +55,7 @@ def page():
 def state():
     if "alpha_csrf" not in session:
         session["alpha_csrf"] = secrets.token_urlsafe(32)
-    return jsonify(status="Ok", result=alpha_engine.access(_db()), csrf=session["alpha_csrf"])
+    return jsonify(status="Ok", result=alpha_paper.access(_paper_db()), csrf=session["alpha_csrf"])
 
 
 @bp.post("/api/alpha/action")
@@ -59,7 +64,7 @@ def action():
     if not isinstance(body, dict) or not isinstance(body.get("action"), str):
         return _error("Invalid action")
     try:
-        return jsonify(status="Ok", result=alpha_engine.access(_db(), body["action"], body.get("payload", {})))
+        return jsonify(status="Ok", result=alpha_paper.access(_paper_db(), lambda s: alpha_paper.action(s, body["action"], body.get("payload", {}))))
     except (ValueError, TypeError) as exc:
         return _error(str(exc))
 
@@ -77,7 +82,7 @@ def bridge():
         "worker_heartbeat": heartbeat.get("at"),
         "paper_bots": sum(str(b.get("mode", "")).upper()=="PAPER" for b in bots),
         "live_bots": sum(str(b.get("mode", "")).upper()=="LIVE" for b in bots),
-        "alpha_execution": "DEMO_ONLY",
+        "alpha_execution": "LOCAL_PAPER_ONLY",
         "competition_api_verified": False,
     })
 
