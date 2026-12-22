@@ -47,6 +47,8 @@ log = logging.getLogger("iifl.swing_bot")
 MODE = "PAPER"          # kept for older imports; the real value comes from current_mode()
 ACTIVE = ("SENDING", "OPEN", "PARTIAL", "UNKNOWN", "CANCELLING")
 KINDS = ("WALL", "WALLHIT", "SCALP")
+RV_SELL, RV_COVER = "RVSELL", "RVCOVER"     # down-move trades: sell held shares, buy them back lower
+RV_KINDS = (RV_SELL, RV_COVER)
 
 BOT_DEFAULTS = {
     **sr.DEFAULTS,
@@ -96,6 +98,13 @@ CREATE TABLE IF NOT EXISTS swing_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, kind TEXT NOT NULL, msg TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS swing_state (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS swing_reverse (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL, qty INTEGER NOT NULL, open_qty INTEGER NOT NULL,
+    sell_px REAL NOT NULL, target REAL NOT NULL, stop REAL NOT NULL,
+    opened_at TEXT NOT NULL, closed_at TEXT, cover_value REAL NOT NULL DEFAULT 0,
+    charges REAL NOT NULL DEFAULT 0, exit_reason TEXT
+);
 """
 
 
@@ -105,7 +114,8 @@ def ensure_schema():
     added = {
         "swing_lots": [("kind", "TEXT NOT NULL DEFAULT 'WALL'"), ("exit_reason", "TEXT"), ("exit_intent", "TEXT")],
         "swing_orders": [("kind", "TEXT NOT NULL DEFAULT 'WALL'"), ("broker_order_id", "TEXT"), ("tag", "TEXT"),
-                         ("filled_qty", "INTEGER NOT NULL DEFAULT 0"), ("avg_px", "REAL"), ("message", "TEXT")],
+                         ("filled_qty", "INTEGER NOT NULL DEFAULT 0"), ("avg_px", "REAL"), ("message", "TEXT"),
+                         ("rv_id", "INTEGER")],
     }
     for table, cols in added.items():
         have = {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -181,6 +191,16 @@ def validate_params(raw):
         raise ValueError("Max shares per minute must be at least the min quantity")
     if not 1 <= p["live_max_orders_per_sec"] <= 9:
         raise ValueError("Live orders per second must be 1–9 (SEBI's threshold is 10)")
+    if not 1 <= p["rv_qty_min"] <= p["rv_qty_max"] <= 5000:
+        raise ValueError("Down-move quantities must be 1 ≤ min ≤ max ≤ 5,000")
+    if not 0 < p["rv_max_lent_pct"] <= 50:
+        raise ValueError("Down-move: at most 50% of held shares may be sold first")
+    if p["rv_target_pct"] <= 0 or not 0 < p["rv_stop_pct"] <= 5:
+        raise ValueError("Down-move target must be > 0 and stop between 0 and 5%")
+    if not 1 <= p["rv_max_open"] <= 50 or p["rv_imbalance_x"] < 1:
+        raise ValueError("Down-move: 1–50 open trades, ask/bid ratio ≥ 1")
+    if p["rv_cover_time"] < p["rv_last_sell_time"] or p["rv_cover_time"] > "15:25":
+        raise ValueError("Down-move buy-back time must be after the last sell time and by 15:25")
     return out
 
 
@@ -213,6 +233,19 @@ def open_lots(mode=None):
     return db.rows("SELECT * FROM swing_lots WHERE open_qty > 0 AND mode=? ORDER BY id", (mode,))
 
 
+def open_legs(mode=None):
+    """Open down-move trades (shares sold first, not yet bought back)."""
+    mode = mode or current_mode()
+    return db.rows("SELECT * FROM swing_reverse WHERE open_qty > 0 AND mode=? ORDER BY id", (mode,))
+
+
+def lent_qty(mode):
+    """Held shares that are sold-first right now: open trades + unfilled sell-first orders."""
+    legs = sum(l["open_qty"] for l in open_legs(mode))
+    pending = sum(o["qty"] - (o["filled_qty"] or 0) for o in active_orders(mode, side="SELL", kind=RV_SELL))
+    return legs + pending
+
+
 def active_orders(mode, **where):
     sql = f"SELECT * FROM swing_orders WHERE mode=? AND status IN ({','.join('?' * len(ACTIVE))})"
     args = [mode, *ACTIVE]
@@ -241,6 +274,13 @@ def summary(price=None, mode=None):
     charges = est_charges if p.get("count_charges") else 0.0
     invested = sum(l["open_qty"] * l["entry"] for l in lots)
     mtm = sum(l["open_qty"] * (price - l["entry"]) for l in lots) if price else 0.0
+    legs = db.rows("SELECT * FROM swing_reverse WHERE mode=?", (mode,))
+    rv_open = [l for l in legs if l["open_qty"] > 0]
+    rv_real = sum((l["qty"] - l["open_qty"]) * l["sell_px"] - l["cover_value"] for l in legs)
+    rv_charges = sum(l["charges"] for l in legs)
+    realized += rv_real
+    est_charges += rv_charges
+    charges = est_charges if p.get("count_charges") else 0.0
     return {
         "mode": mode, "capital": p["capital"], "invested": round(invested, 2),
         "cash": round(p["capital"] - invested + realized - charges, 2),
@@ -255,6 +295,11 @@ def summary(price=None, mode=None):
                         "gross": round(sum(l["sold_value"] - (l["qty"] - l["open_qty"]) * l["entry"]
                                            for l in every if l["kind"] == k), 2),
                         "open": sum(1 for l in lots if l["kind"] == k)} for k in KINDS},
+        "reverse": {"enabled": bool(p.get("rv_enabled")), "live": bool(p.get("rv_live")),
+                    "closed": sum(1 for l in legs if l["open_qty"] == 0), "open": len(rv_open),
+                    "lent_qty": sum(l["open_qty"] for l in rv_open), "gross": round(rv_real, 2),
+                    "unrealized": round(sum(l["open_qty"] * (l["sell_px"] - price) for l in rv_open), 2) if price else None,
+                    "wins": sum(1 for l in legs if l["open_qty"] == 0 and l["qty"] * l["sell_px"] > l["cover_value"])},
     }
 
 
@@ -316,6 +361,10 @@ def _tick_up(x, tick):
     return math.ceil(round(x / tick, 6)) * tick
 
 
+def _tick_down(x, tick):
+    return math.floor(round(x / tick, 6)) * tick
+
+
 # ------------------------------------------------------------------ the bot
 class SwingBot:
     def __init__(self, now_fn=None, broker_api=None):
@@ -334,6 +383,8 @@ class SwingBot:
         self._bids, self._asks = [], []
         self._ltp, self._vwap, self._ratio = None, None, 0.0
         self._scalp_orders = 0
+        self.last_rv = None
+        self.rv_note = None
         self.mode = current_mode()
         self._last_sync = None
         self._last_recon = None
@@ -363,6 +414,7 @@ class SwingBot:
         self.minutes.seed(rows)
         self.walls = {"BID": {}, "ASK": {}}          # nothing carries over from yesterday
         self.last_scalp, self.last_block, self._scalp_orders = None, None, 0
+        self.last_rv, self.rv_note = None, None
         self.prev_close = prior[-1]["close"] if prior else None
         self.day = today
         # IIFL DAY orders from earlier days no longer exist at the exchange
@@ -458,9 +510,13 @@ class SwingBot:
                 why = self._try_scalp(now, ts, best_bid, rsi, p, detail)
                 if why:
                     self.last_block = f"scalp: {why} ({now:%H:%M:%S})"
+        if best_bid:
+            self._rv_manage(now, ts, p)
+            self._rv_try_sell(now, ts, p, bids, asks, ltp, vwap, rsi, rsi_p, best_bid, best_ask)
         if mode == "LIVE":
             self._live_exits(ts, p)
         info["block"] = self.last_block
+        info["reverse"] = self.rv_note
         info["scalp"] = self.scalp_note
         info["sells"] = getattr(self, "sell_note", None)
         set_state("heartbeat", info)
@@ -573,10 +629,11 @@ class SwingBot:
         p = p or params()
         mode = self.mode
         qty = int(qty)
-        if side == "BUY":
+        rv = kind in RV_KINDS              # buy-backs restore held shares: no new-buy limits apply
+        if side == "BUY" and not rv:
             since = (self.now_fn() - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
             bought = db.scalar("SELECT COALESCE(SUM(qty),0) FROM swing_orders WHERE mode=? AND side='BUY' "
-                               "AND ts >= ? AND status NOT IN ('REJECTED')", (mode, since)) or 0
+                               "AND kind != 'RVCOVER' AND ts >= ? AND status NOT IN ('REJECTED')", (mode, since)) or 0
             qty = min(qty, int(p["max_qty_per_min"]) - int(bought))
             if qty < 1:
                 return None, f"max {int(p['max_qty_per_min']):,} shares/min reached"
@@ -584,10 +641,11 @@ class SwingBot:
         if mode == "LIVE":
             if get_state("halted", False):
                 return None, "LIVE orders halted (Cancel all) – press Resume"
-            if side == "BUY":
+            if side == "BUY" and not rv:
                 qty = min(qty, int(p["live_max_qty_per_order"]))
                 used = sum(l["open_qty"] * l["entry"] for l in open_lots("LIVE")) + \
-                    sum((o["qty"] - (o["filled_qty"] or 0)) * o["limit_px"] for o in active_orders("LIVE", side="BUY"))
+                    sum((o["qty"] - (o["filled_qty"] or 0)) * o["limit_px"] for o in active_orders("LIVE", side="BUY")
+                        if o["kind"] != RV_COVER)
                 qty = min(qty, int((p["live_max_capital"] - used) // max(limit, 0.01)))
                 if qty < 1:
                     return None, f"live capital limit ₹{p['live_max_capital']:,.0f} reached"
@@ -598,21 +656,26 @@ class SwingBot:
                 return None, f"live limit {p['live_max_orders_per_sec']} orders/sec"
             since = (now - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
             cap = p["live_max_orders_per_min"] if side == "BUY" else p["live_max_sell_orders_per_min"]
-            if db.scalar("SELECT COUNT(*) FROM swing_orders WHERE mode='LIVE' AND side=? AND ts >= ?",
-                         (side, since)) >= cap:
+            if not rv and db.scalar("SELECT COUNT(*) FROM swing_orders WHERE mode='LIVE' AND side=? AND ts >= ?",
+                                    (side, since)) >= cap:
                 return None, f"live {side.lower()} limit {cap}/min"
         tag = self._tag(ts, side, kind) if mode == "LIVE" else None
         with db.tx() as c:
-            c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status, lot_id, kind, tag) "
-                      "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO swing_orders(mode, ts, side, qty, limit_px, reason, status, lot_id, kind, tag, rv_id) "
+                      "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                       (mode, ts, side, qty, round(limit, 2), json.dumps(meta), "SENDING" if mode == "LIVE" else "OPEN",
-                       lot_id, kind, tag))
+                       lot_id, kind, tag, meta.get("rv_id")))
             oid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
         if mode != "LIVE":
             if market:                                   # paper market order: fills now, walking the book
                 o = db.row("SELECT * FROM swing_orders WHERE id=?", (oid,))
                 px = self._walk(self._asks if side == "BUY" else self._bids, qty) or limit
-                if side == "BUY":
+                if rv:
+                    self._rv_fill(o, qty, px, ts, p)
+                    with db.tx() as c:
+                        c.execute("UPDATE swing_orders SET status='FILLED', done_at=?, fill_px=?, filled_qty=? "
+                                  "WHERE id=?", (ts, px, qty, oid))
+                elif side == "BUY":
                     self._fill_buy(o, ts, p, px=px)
                 else:
                     self._fill_sell(o, px, ts, p)
@@ -803,7 +866,7 @@ class SwingBot:
     def _paper_fills(self, ts, ltp, best_bid, best_ask):
         p = params()
         for o in active_orders("PAPER"):
-            if not self._limit_filled(o, ltp, best_bid, best_ask):
+            if o["kind"] in RV_KINDS or not self._limit_filled(o, ltp, best_bid, best_ask):
                 continue
             if o["side"] == "BUY":
                 self._fill_buy(o, ts, p)
@@ -873,6 +936,113 @@ class SwingBot:
         event("FILL", f"{lot['mode']} {lot['kind']} SOLD {qty} of lot #{lot['id']} @ {px:.2f} ({reason}) "
                       f"profit ₹{qty * (px - lot['entry']):,.0f}", ts)
 
+    # ---- down-move trades: sell held shares first, buy them back lower
+    def _rv_try_sell(self, now, ts, p, bids, asks, ltp, vwap, rsi, rsi_p, best_bid, best_ask):
+        ok, detail, ratio = sr.reverse_signal(p, bids, asks, ltp, vwap, rsi, rsi_p)
+        if not p.get("rv_enabled"):
+            self.rv_note = None
+            return
+        self.rv_note = detail
+        if not ok:
+            return
+        hhmm = now.strftime("%H:%M")
+        why = None
+        if hhmm < "09:20" or hhmm > p["rv_last_sell_time"]:
+            why = "outside sell-first hours"
+        elif get_state("paused", False):
+            why = "paused"
+        elif self.last_rv and (now - self.last_rv).total_seconds() < p["rv_gap_sec"]:
+            return                                          # pacing, not a block
+        elif len(open_legs(self.mode)) + len(active_orders(self.mode, kind=RV_SELL)) >= p["rv_max_open"]:
+            why = f"{int(p['rv_max_open'])} sell-first trades already open"
+        elif best_ask and (best_ask - best_bid) / best_bid * 100 > p["max_spread_pct"]:
+            why = f"spread {best_bid}/{best_ask} wider than {p['max_spread_pct']}%"
+        if why:
+            self.rv_note = f"{detail} – {why}"
+            return
+        held = sum(l["open_qty"] for l in open_lots(self.mode))
+        busy = sum(o["qty"] - (o["filled_qty"] or 0) for o in active_orders(self.mode, side="SELL")
+                   if o["kind"] not in RV_KINDS)
+        room = min(int(held * p["rv_max_lent_pct"] / 100) - lent_qty(self.mode), held - lent_qty(self.mode) - busy)
+        qty, note = sr.reverse_qty(p, ratio, bids, best_bid, max(0, room))
+        if qty < 1:
+            self.rv_note = f"{detail} – {note}"
+            return
+        self.last_rv = now
+        if self.mode == "LIVE" and not p.get("rv_live"):
+            event("RV_SHADOW", f"would SELL {qty} held shares @ ≈{best_bid} ({detail}, {note}); buy back at "
+                               f"{_tick_down(best_bid * (1 - p['rv_target_pct'] / 100), p['tick']):.2f} or stop "
+                               f"{_tick_up(best_bid * (1 + p['rv_stop_pct'] / 100), p['tick']):.2f} – shadow mode, "
+                               f"nothing sent", ts)
+            self.rv_note = f"{detail} – shadow: would sell {qty}"
+            return
+        oid, err = self._place(ts, "SELL", qty, best_bid, RV_SELL, {"why": "RV_SELL", "detail": detail}, p=p, market=True)
+        self.rv_note = f"{detail} – {'sold ' + str(qty) if oid else err}"
+
+    def _rv_manage(self, now, ts, p):
+        """Buy back each open sell-first trade at its target, its stop, or at rv_cover_time."""
+        legs = open_legs(self.mode)
+        if not legs:
+            return
+        working = {o["rv_id"] for o in active_orders(self.mode, kind=RV_COVER)}
+        ask = self._asks[0][0] if self._asks else None
+        hhmm = now.strftime("%H:%M")
+        for leg in legs:
+            if leg["id"] in working:
+                continue
+            cost = self._walk(self._asks, leg["open_qty"]) if self._asks else None
+            why = "EOD" if leg["opened_at"][:10] < ts[:10] else sr.reverse_exit(p, leg, ask, cost, hhmm)
+            if not why:
+                continue
+            oid, err = self._place(ts, "BUY", leg["open_qty"], ask or leg["sell_px"], RV_COVER,
+                                   {"why": "RV_" + why, "rv_id": leg["id"]}, p=p, market=True)
+            if err:
+                event("WARN", f"buy-back of sell-first #{leg['id']} not placed: {err}", ts)
+                break
+
+    def _rv_fill(self, o, qty, px, ts, p):
+        """Book a fill of a sell-first order (opens/extends a trade) or a buy-back (closes it)."""
+        qty = int(qty)
+        if qty <= 0:
+            return
+        if o["kind"] == RV_SELL:
+            ch = leg_charges(qty * px, "SELL", "DELIVERY", p["brokerage_per_order"])
+            leg = db.row("SELECT * FROM swing_reverse WHERE id=?", (o["rv_id"],)) if o.get("rv_id") else None
+            with db.tx() as c:
+                if leg:
+                    n = leg["qty"] + qty
+                    avg = (leg["sell_px"] * leg["qty"] + px * qty) / n
+                    c.execute("UPDATE swing_reverse SET qty=?, open_qty=open_qty+?, sell_px=?, target=?, stop=?, "
+                              "charges=charges+? WHERE id=?",
+                              (n, qty, avg, _tick_down(avg * (1 - p["rv_target_pct"] / 100), p["tick"]),
+                               _tick_up(avg * (1 + p["rv_stop_pct"] / 100), p["tick"]), ch, leg["id"]))
+                    rid = leg["id"]
+                else:
+                    c.execute("INSERT INTO swing_reverse(mode, qty, open_qty, sell_px, target, stop, opened_at, charges) "
+                              "VALUES(?,?,?,?,?,?,?,?)",
+                              (o["mode"], qty, qty, px, _tick_down(px * (1 - p["rv_target_pct"] / 100), p["tick"]),
+                               _tick_up(px * (1 + p["rv_stop_pct"] / 100), p["tick"]), ts, ch))
+                    rid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+                c.execute("UPDATE swing_orders SET rv_id=? WHERE id=?", (rid, o["id"]))
+            leg = db.row("SELECT * FROM swing_reverse WHERE id=?", (rid,))
+            event("FILL", f"{o['mode']} SELL-FIRST {qty} held shares @ {px:.2f} → #{rid}, buy back at "
+                          f"{leg['target']:.2f} (stop {leg['stop']:.2f})", ts)
+            return
+        leg = db.row("SELECT * FROM swing_reverse WHERE id=?", (o["rv_id"],))
+        if not leg:
+            event("ERROR", f"buy-back order #{o['id']} has no sell-first trade", ts)
+            return
+        qty = min(qty, leg["open_qty"])
+        ch = leg_charges(qty * px, "BUY", "DELIVERY", p["brokerage_per_order"])
+        left = leg["open_qty"] - qty
+        why = (_meta(o).get("why") or "RV_").replace("RV_", "")
+        with db.tx() as c:
+            c.execute("UPDATE swing_reverse SET open_qty=?, cover_value=cover_value+?, charges=charges+?, "
+                      "closed_at=?, exit_reason=? WHERE id=?",
+                      (left, qty * px, ch, ts if left == 0 else None, why, leg["id"]))
+        event("FILL", f"{o['mode']} BOUGHT BACK {qty} @ {px:.2f} for sell-first #{leg['id']} ({why}) "
+                      f"profit ₹{qty * (leg['sell_px'] - px):,.0f} before charges", ts)
+
     # ---- LIVE: order-book sync, exits, reconciliation
     def _live_sync(self, now, ts, p, force=False):
         if not force and self._last_sync and (now - self._last_sync).total_seconds() < p["live_sync_sec"]:
@@ -910,7 +1080,9 @@ class SwingBot:
                 avg = r.get("avg_price") or None
                 prev_val = (o["avg_px"] or 0) * (o["filled_qty"] or 0)
                 px = round((avg * filled - prev_val) / delta, 4) if avg else o["limit_px"]
-                if o["side"] == "BUY":
+                if o["kind"] in RV_KINDS:
+                    self._rv_fill(o, delta, px, ts, p)
+                elif o["side"] == "BUY":
                     self._fill_buy(o, ts, p, qty=delta, px=px)
                 else:
                     lot = db.row("SELECT * FROM swing_lots WHERE id=?", (o["lot_id"],))
@@ -962,6 +1134,9 @@ class SwingBot:
         todo.sort(key=lambda l: (0 if l["exit_intent"] else 1, l["target"]))
         self.sell_note = (f"{len(todo)} lot(s) waiting for a target order" if p.get("resting_targets")
                           else f"{len(todo)} lot(s) at target – selling at market") if todo else None
+        # shares physically at IIFL for lot sells = lots − sold-first (lent) − lot sells already working
+        free = sum(l["open_qty"] for l in open_lots("LIVE")) - lent_qty("LIVE") - \
+            sum(o["qty"] - (o["filled_qty"] or 0) for o in active_orders("LIVE", side="SELL") if o["kind"] not in RV_KINDS)
         for l in todo:
             intent = None
             if l["exit_intent"]:
@@ -985,7 +1160,12 @@ class SwingBot:
                 if not bid or bid < l["target"] - 1e-6 or got is None or got < l["entry"]:
                     continue                                # not there yet: nothing pending at IIFL
                 market, price = True, bid
+            if qty > free:
+                self.sell_note = f"lot #{l['id']} waits: {lent_qty('LIVE'):,} shares are sold-first, buy-back pending"
+                continue
             oid, err = self._place(ts, "SELL", qty, price, l["kind"], {"why": why}, lot_id=l["id"], p=p, market=market)
+            if oid:
+                free -= qty
             if err:
                 # keep the exit intent: it is retried next second. Sells never block buys.
                 self.sell_note = f"{len(todo)} lot(s) waiting for a sell order ({err})"
@@ -1007,10 +1187,13 @@ class SwingBot:
         except Exception as e:  # noqa: BLE001
             log.warning("event=SWING_RECON_FAILED error=%s", e)
             return
-        set_state("recon", {"ts": ts, "bot_qty": ours, "broker_qty": owned})
-        if owned < ours and not get_state("paused", False):
+        lent = lent_qty("LIVE")
+        expected = ours - lent              # sold-first shares are out until their buy-back
+        set_state("recon", {"ts": ts, "bot_qty": ours, "broker_qty": owned, "lent_qty": lent})
+        if owned < expected and not get_state("paused", False):
             set_state("paused", True)
-            event("MISMATCH", f"IIFL shows {owned:,} SBC shares but the bot's LIVE lots hold {ours:,}. "
+            event("MISMATCH", f"IIFL shows {owned:,} SBC shares but the bot's LIVE lots hold {ours:,}"
+                              + (f" ({lent:,} sold-first)" if lent else "") + ". "
                               f"New buys PAUSED – check the IIFL app, then press 'Allow new buys'.", ts)
 
     def _expire_orders(self, now, ts):
@@ -1049,6 +1232,10 @@ class SwingBot:
             n = c.execute("UPDATE swing_orders SET status='CANCELLED', done_at=? WHERE status='OPEN' AND mode='PAPER'",
                           (ts,)).rowcount
         s = summary((get_state("heartbeat") or {}).get("ltp"), self.mode)
+        left = open_legs(self.mode)
+        if left:
+            event("WARN", f"{len(left)} sell-first trade(s) still open at day end "
+                          f"({sum(l['open_qty'] for l in left):,} shares) – bought back at tomorrow's open", ts)
         event("EOD", f"day end · {self.mode} · {n} paper orders cancelled · realised ₹{s['realized_net']:,.0f} · "
                      f"open lots {s['open_lots']} ({s['open_qty']:,} sh) · unrealised ₹{s['unrealized']:,.0f}", ts)
 
@@ -1120,7 +1307,15 @@ def main(argv=None):
     else:
         hb = get_state("heartbeat") or {}
         print(json.dumps({"mode": current_mode(), "live_gate": live_gate(),
-                          "heartbeat": {k: hb.get(k) for k in ("ts", "ltp", "rsi", "block")},
+                          "heartbeat": {k: hb.get(k) for k in ("ts", "ltp", "rsi", "block", "scalp", "reverse", "sells")},
+                          "paused": bool(get_state("paused", False)), "halted": bool(get_state("halted", False)),
+                          "recon": get_state("recon"),
+                          "limits": {k: params()[k] for k in ("capital", "live_max_capital", "sw_underwater_cap",
+                                                               "sw_floor_price", "last_buy_time", "qty_min", "qty_max",
+                                                               "live_max_qty_per_order", "rv_enabled", "rv_live")},
+                          "recent_blocks": [r["msg"] for r in db.rows(
+                              "SELECT msg FROM swing_events WHERE kind IN ('REJECT','MISMATCH','SESSION','ERROR','WARN') "
+                              "ORDER BY id DESC LIMIT 8")],
                           "summary": summary(hb.get("ltp"))}, indent=1))
 
 

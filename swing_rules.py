@@ -62,6 +62,24 @@ DEFAULTS = {
     "qty_min": 10,
     "qty_max": 200,
     "max_qty_per_min": 1000,       # shares bought per minute, all signals together
+    # ---- down-move trades (22 Dec 2026): SELL shares the bot already holds when the
+    #      book turns sell-heavy, BUY the same quantity back lower. Lots are untouched;
+    #      their shares are only "lent" until the buy-back. Every sell is bought back
+    #      the same day: at the target, at the stop, or at rv_cover_time.
+    "rv_enabled": 0,               # 1 = on, 0 = off
+    "rv_live": 0,                  # in LIVE: 0 = only LOG what it would do (shadow), 1 = real orders
+    "rv_imbalance_x": 2.0,         # top-5 ask qty >= x * top-5 bid qty
+    "rv_need_rsi_falling": 1,
+    "rv_need_below_vwap": 1,
+    "rv_qty_min": 10,
+    "rv_qty_max": 200,
+    "rv_target_pct": 0.8,          # buy back this % below the sell price (profit)
+    "rv_stop_pct": 0.6,            # buy back if the price rises this % above the sell price (loss)
+    "rv_max_lent_pct": 20.0,       # at most this % of the bot's held shares sold-first at once
+    "rv_max_open": 5,              # open sell-first trades at once
+    "rv_gap_sec": 20,              # at most one sell-first order per this many seconds
+    "rv_last_sell_time": "14:45",  # no new sell-first after this (HH:MM)
+    "rv_cover_time": "15:10",      # everything still open is bought back from this time
 }
 
 
@@ -187,3 +205,54 @@ def smart_qty(p, strength, asks, ref_px):
         if want < lo:
             return 0, f"only {offered} shares offered within {p['max_spread_pct']}% – below min {lo}"
     return want, note
+
+
+# ---------------------------------------------------------------- down-move trades
+def reverse_signal(p, bids, asks, ltp, vwap, rsi, rsi_prev):
+    """Mirror of scalp_signal: ask-heavy top-5 book (+ RSI falling, + below VWAP).
+    Returns (ok, detail, ask/bid ratio)."""
+    if not p.get("rv_enabled"):
+        return False, "down-move trades off", 0.0
+    bq = sum(l[1] or 0 for l in (bids or [])[:5])
+    aq = sum(l[1] or 0 for l in (asks or [])[:5])
+    if not bq or not aq:
+        return False, "no depth", 0.0
+    ratio = aq / bq
+    if ratio < p["rv_imbalance_x"]:
+        return False, f"ask/bid {ratio:.1f}x < {p['rv_imbalance_x']}x", ratio
+    if p.get("rv_need_rsi_falling") and not (rsi is not None and rsi_prev is not None and rsi < rsi_prev):
+        return False, f"ask/bid {ratio:.1f}x but RSI not falling", ratio
+    if p.get("rv_need_below_vwap") and not (vwap and ltp < vwap):
+        return False, f"ask/bid {ratio:.1f}x but price not below VWAP", ratio
+    return True, f"ask/bid {ratio:.1f}x", ratio
+
+
+def reverse_qty(p, ratio, bids, ref_px, room):
+    """Shares to sell first: rv_qty_min at the signal minimum up to rv_qty_max at 4x it,
+    never more than `room` (shares free to lend) or the bids within max_spread_pct of ref_px.
+    Returns (qty, note); qty 0 = do not sell."""
+    lo, hi = int(p["rv_qty_min"]), int(p["rv_qty_max"])
+    x = p["rv_imbalance_x"] or 2.0
+    strength = _clip(((ratio or 0) - x) / (3 * x))
+    want = int(round(lo + (hi - lo) * strength))
+    note = f"strength {strength:.2f} → {want}"
+    floor_px = ref_px * (1 - p["max_spread_pct"] / 100)
+    bid_qty = sum(int(q or 0) for px, q, *_ in (bids or []) if px and px >= floor_px - 1e-9)
+    want = min(want, int(room), bid_qty)
+    if want < lo:
+        return 0, f"only {min(int(room), bid_qty)} shares free/bid – below min {lo}"
+    return want, note
+
+
+def reverse_exit(p, leg, ask, cost, hhmm):
+    """Why an open sell-first trade must be bought back now, or None.
+    leg: dict with target/stop; cost: average price to buy its open qty from the book."""
+    if ask is None or cost is None:
+        return "EOD" if hhmm >= p["rv_cover_time"] else None
+    if cost <= leg["target"] + 1e-9:
+        return "TARGET"
+    if ask >= leg["stop"] - 1e-9:
+        return "STOP"
+    if hhmm >= p["rv_cover_time"]:
+        return "EOD"
+    return None

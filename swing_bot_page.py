@@ -85,7 +85,7 @@ def reset():
         return _err("Send confirm=RESET")
     bot.ensure_schema()
     with db.tx() as c:
-        for t in ("swing_lots", "swing_orders", "swing_events"):
+        for t in ("swing_lots", "swing_orders", "swing_events", "swing_reverse"):
             c.execute(f"DELETE FROM {t} WHERE 1=1" if t == "swing_events" else f"DELETE FROM {t} WHERE mode='PAPER'")
     bot.event("RESET", "Paper lots, orders and log cleared")
     return jsonify({"status": "Ok", "result": True})

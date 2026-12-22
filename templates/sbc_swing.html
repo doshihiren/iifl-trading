@@ -123,7 +123,13 @@ const LABELS = {
   poll_sec: 'Poll IIFL every (s)', last_buy_time: 'No buys after (HH:MM)',
   sc_enabled: 'Scalp on (1) / off (0)', sc_qty: 'Scalp qty per order', sc_target_pct: 'Scalp target %',
   sc_imbalance_x: 'Scalp: top-5 bid ≥ x × ask', sc_order_gap_sec: 'Scalp: 1 order every (s)', sc_max_open_orders: 'Scalp: max unfilled orders',
-  sc_rebuy_gap_pct: 'Scalp: no buy within % below last', sc_need_rsi_rising: 'Scalp needs RSI rising (1/0)', sc_need_above_vwap: 'Scalp needs price > VWAP (1/0)'};
+  sc_rebuy_gap_pct: 'Scalp: no buy within % below last', sc_need_rsi_rising: 'Scalp needs RSI rising (1/0)', sc_need_above_vwap: 'Scalp needs price > VWAP (1/0)',
+  rv_enabled: '▼ Down-move trades on (1) / off (0)', rv_live: '▼ LIVE: real orders (1) / log only (0)',
+  rv_imbalance_x: '▼ Sell first when top-5 ask ≥ x × bid', rv_need_rsi_falling: '▼ Needs RSI falling (1/0)',
+  rv_need_below_vwap: '▼ Needs price < VWAP (1/0)', rv_qty_min: '▼ Min shares per sell-first', rv_qty_max: '▼ Max shares per sell-first',
+  rv_target_pct: '▼ Buy back % lower (profit)', rv_stop_pct: '▼ Buy back if % higher (stop)',
+  rv_max_lent_pct: '▼ Max % of held shares sold first', rv_max_open: '▼ Max open sell-first trades',
+  rv_gap_sec: '▼ 1 sell-first every (s)', rv_last_sell_time: '▼ No sell-first after (HH:MM)', rv_cover_time: '▼ Buy back everything from (HH:MM)'};
 let S = null, TAB = 'events', built = false;
 
 async function api(url, body) {
@@ -147,7 +153,7 @@ function render() {
       : `<span class="pill">PAPER – nothing is sent to IIFL</span>`) +
     (S.live_requested && S.live_gate.length ? S.live_gate.map(g => `<span class="pill warn">Not live: ${esc(g)}</span>`).join('') : '') +
     (S.halted ? '<span class="pill bad"><b>HALTED – no LIVE orders until Resume</b></span>' : '') +
-    (rc ? `<span class="pill ${rc.broker_qty < rc.bot_qty ? 'bad' : 'ok'}">IIFL holds ${n(rc.broker_qty)} · bot lots ${n(rc.bot_qty)} (${esc(rc.ts.slice(11))})</span>` : '');
+    (rc ? `<span class="pill ${rc.broker_qty < rc.bot_qty - (rc.lent_qty || 0) ? 'bad' : 'ok'}">IIFL holds ${n(rc.broker_qty)} · bot lots ${n(rc.bot_qty)}${rc.lent_qty ? ' − ' + n(rc.lent_qty) + ' sold-first' : ''} (${esc(rc.ts.slice(11))})</span>` : '');
   $('liveBtn').className = S.live_requested ? 'secondary' : 'go';
   $('liveBtn').textContent = S.live_requested ? '↩ Back to PAPER' : '🔴 Go LIVE';
   $('resumeBtn').style.display = S.halted ? '' : 'none';
@@ -163,7 +169,8 @@ function render() {
     (h.depth_levels === 0 ? '<span class="pill bad">No order-book levels from IIFL – walls cannot be seen</span>' : `<span class="pill">Depth levels ${h.depth_levels ?? '–'}</span>`) +
     (h.total_bid_qty ? `<span class="pill">Total bid ${n(h.total_bid_qty)} / ask ${n(h.total_ask_qty)}</span>` : '') +
     (h.block ? `<span class="pill warn">Last buy signal skipped: ${esc(h.block)}</span>` : '') +
-    (h.sells ? `<span class="pill">Sells: ${esc(h.sells)}</span>` : '');
+    (h.sells ? `<span class="pill">Sells: ${esc(h.sells)}</span>` : '') +
+    (h.reverse ? `<span class="pill ${/x$|sold|would/.test(h.reverse) ? 'ok' : ''}">Down-move: ${esc(h.reverse)}</span>` : '');
   $('pauseBtn').className = S.paused ? 'go' : 'stop';
   $('pauseBtn').textContent = S.paused ? '▶ Allow new buys' : '⏸ Pause new buys';
   $('pauseNote').textContent = S.paused ? 'Paused – targets still sell, no new buys.' : 'Running – new buys allowed when rules agree.';
@@ -174,6 +181,7 @@ function render() {
     <div><span>Wall trades</span><b class="${cls(s.by_kind.WALL.gross)}">${rs(s.by_kind.WALL.gross)}</b><span>${s.by_kind.WALL.closed} closed · ${s.by_kind.WALL.open} open · before charges</span></div>
     <div><span>Wall-traded buys</span><b class="${cls(s.by_kind.WALLHIT.gross)}">${rs(s.by_kind.WALLHIT.gross)}</b><span>${s.by_kind.WALLHIT.closed} closed · ${s.by_kind.WALLHIT.open} open</span></div>
     <div><span>Scalp trades</span><b class="${cls(s.by_kind.SCALP.gross)}">${rs(s.by_kind.SCALP.gross)}</b><span>${s.by_kind.SCALP.closed} closed · ${s.by_kind.SCALP.open} open · before charges</span></div>
+    <div><span>Down-move trades (sell first, buy back)</span><b class="${cls(s.reverse.gross)}">${rs(s.reverse.gross)}</b><span>${s.reverse.enabled ? (S.mode === 'LIVE' && !s.reverse.live ? 'LOG ONLY · ' : '') + s.reverse.closed + ' closed (' + s.reverse.wins + ' won) · ' + s.reverse.open + ' open' + (s.reverse.lent_qty ? ' · ' + n(s.reverse.lent_qty) + ' sh out' : '') : 'off'}</span></div>
     <div><span>Unrealised (open lots)</span><b class="${cls(s.unrealized)}">${rs(s.unrealized)}</b></div>
     <div><span>Underwater lots</span><b class="${uwPct > 80 ? 'neg' : ''}">${rs(s.underwater)}</b><span>cap ${rs(s.underwater_cap)} · ${uwPct.toFixed(0)}%</span></div>
     <div><span>Open lots / shares</span><b>${s.open_lots} / ${n(s.open_qty)}</b><span>${s.closed_lots} closed</span></div>`;
