@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS swing_reverse (
     mode TEXT NOT NULL, qty INTEGER NOT NULL, open_qty INTEGER NOT NULL,
     sell_px REAL NOT NULL, target REAL NOT NULL, stop REAL NOT NULL,
     opened_at TEXT NOT NULL, closed_at TEXT, cover_value REAL NOT NULL DEFAULT 0,
-    charges REAL NOT NULL DEFAULT 0, exit_reason TEXT
+    charges REAL NOT NULL DEFAULT 0, exit_reason TEXT, src TEXT NOT NULL DEFAULT 'BOOK'
 );
 """
 
@@ -116,6 +116,7 @@ def ensure_schema():
         "swing_orders": [("kind", "TEXT NOT NULL DEFAULT 'WALL'"), ("broker_order_id", "TEXT"), ("tag", "TEXT"),
                          ("filled_qty", "INTEGER NOT NULL DEFAULT 0"), ("avg_px", "REAL"), ("message", "TEXT"),
                          ("rv_id", "INTEGER")],
+        "swing_reverse": [("src", "TEXT NOT NULL DEFAULT 'BOOK'")],
     }
     for table, cols in added.items():
         have = {r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -199,6 +200,10 @@ def validate_params(raw):
         raise ValueError("Down-move target must be > 0 and stop between 0 and 5%")
     if not 1 <= p["rv_max_open"] <= 50 or p["rv_imbalance_x"] < 1:
         raise ValueError("Down-move: 1–50 open trades, ask/bid ratio ≥ 1")
+    if not 1 <= p["ch_qty"] <= 5000 or not 1 <= p["ch_max_levels"] <= 30 or not 0 < p["ch_max_float_pct"] <= 50:
+        raise ValueError("Churn: 1–5,000 shares, 1–30 levels, at most 50% of held shares")
+    if min(p["ch_bounce_pct"], p["ch_step_pct"], p["ch_target_pct"]) <= 0 or not 0 < p["ch_stop_pct"] <= 10:
+        raise ValueError("Churn: bounce/step/target must be > 0 and stop 0–10%")
     if p["rv_cover_time"] < p["rv_last_sell_time"] or p["rv_cover_time"] > "15:25":
         raise ValueError("Down-move buy-back time must be after the last sell time and by 15:25")
     return out
@@ -263,6 +268,17 @@ def _meta(o):
         return {}
 
 
+def _leg_stats(legs, price):
+    done = [l for l in legs if l["open_qty"] == 0]
+    gross = sum((l["qty"] - l["open_qty"]) * l["sell_px"] - l["cover_value"] for l in legs)
+    charges = sum(l["charges"] for l in done)
+    op = [l for l in legs if l["open_qty"] > 0]
+    return {"closed": len(done), "open": len(op), "out_qty": sum(l["open_qty"] for l in op),
+            "wins": sum(1 for l in done if l["qty"] * l["sell_px"] > l["cover_value"]),
+            "gross": round(gross, 2), "net": round(gross - charges, 2),
+            "unrealized": round(sum(l["open_qty"] * (l["sell_px"] - price) for l in op), 2) if price else None}
+
+
 def summary(price=None, mode=None):
     p = params()
     mode = mode or current_mode()
@@ -275,6 +291,7 @@ def summary(price=None, mode=None):
     invested = sum(l["open_qty"] * l["entry"] for l in lots)
     mtm = sum(l["open_qty"] * (price - l["entry"]) for l in lots) if price else 0.0
     legs = db.rows("SELECT * FROM swing_reverse WHERE mode=?", (mode,))
+    shadow = db.rows("SELECT * FROM swing_reverse WHERE mode='SHADOW'") if mode == "LIVE" else []
     rv_open = [l for l in legs if l["open_qty"] > 0]
     rv_real = sum((l["qty"] - l["open_qty"]) * l["sell_px"] - l["cover_value"] for l in legs)
     rv_charges = sum(l["charges"] for l in legs)
@@ -295,6 +312,9 @@ def summary(price=None, mode=None):
                         "gross": round(sum(l["sold_value"] - (l["qty"] - l["open_qty"]) * l["entry"]
                                            for l in every if l["kind"] == k), 2),
                         "open": sum(1 for l in lots if l["kind"] == k)} for k in KINDS},
+        "sell_first": {src: _leg_stats([l for l in legs if (l["src"] or "BOOK") == src], price) for src in ("BOOK", "CHURN")},
+        "shadow": {src: _leg_stats([l for l in shadow if (l["src"] or "BOOK") == src], price) for src in ("BOOK", "CHURN")},
+        "churn": {"enabled": bool(p.get("ch_enabled")), "live": bool(p.get("ch_live"))},
         "reverse": {"enabled": bool(p.get("rv_enabled")), "live": bool(p.get("rv_live")),
                     "closed": sum(1 for l in legs if l["open_qty"] == 0), "open": len(rv_open),
                     "lent_qty": sum(l["open_qty"] for l in rv_open), "gross": round(rv_real, 2),
@@ -385,6 +405,7 @@ class SwingBot:
         self._scalp_orders = 0
         self.last_rv = None
         self.rv_note = None
+        self.ch_low, self.ch_note = None, None
         self.mode = current_mode()
         self._last_sync = None
         self._last_recon = None
@@ -415,6 +436,7 @@ class SwingBot:
         self.walls = {"BID": {}, "ASK": {}}          # nothing carries over from yesterday
         self.last_scalp, self.last_block, self._scalp_orders = None, None, 0
         self.last_rv, self.rv_note = None, None
+        self.ch_low, self.ch_note = None, None
         self.prev_close = prior[-1]["close"] if prior else None
         self.day = today
         # IIFL DAY orders from earlier days no longer exist at the exchange
@@ -513,10 +535,12 @@ class SwingBot:
         if best_bid:
             self._rv_manage(now, ts, p)
             self._rv_try_sell(now, ts, p, bids, asks, ltp, vwap, rsi, rsi_p, best_bid, best_ask)
+            self._churn_try_sell(now, ts, p, ltp, best_bid, best_ask)
         if mode == "LIVE":
             self._live_exits(ts, p)
         info["block"] = self.last_block
         info["reverse"] = self.rv_note
+        info["churn"] = self.ch_note
         info["scalp"] = self.scalp_note
         info["sells"] = getattr(self, "sell_note", None)
         set_state("heartbeat", info)
@@ -936,7 +960,55 @@ class SwingBot:
         event("FILL", f"{lot['mode']} {lot['kind']} SOLD {qty} of lot #{lot['id']} @ {px:.2f} ({reason}) "
                       f"profit ₹{qty * (px - lot['entry']):,.0f}", ts)
 
-    # ---- down-move trades: sell held shares first, buy them back lower
+    # ---- sell-first trades (down-move + churn): sell held shares, buy them back lower.
+    #      In LIVE with the real-orders switch off, the same trades run as SHADOW legs:
+    #      opened and closed at real bid/ask prices, never sent, scored on the dashboard.
+    def _leg_mode(self, src, p):
+        if self.mode == "LIVE" and not p.get("ch_live" if src == "CHURN" else "rv_live"):
+            return "SHADOW"
+        return self.mode
+
+    def _levels(self, src, px, p):
+        t, s = (p["ch_target_pct"], p["ch_stop_pct"]) if src == "CHURN" else (p["rv_target_pct"], p["rv_stop_pct"])
+        return _tick_down(px * (1 - t / 100), p["tick"]), _tick_up(px * (1 + s / 100), p["tick"])
+
+    def _sell_room(self, now, p, best_bid, best_ask, lm):
+        """Common checks for any new sell-first. Returns a block reason or None."""
+        hhmm = now.strftime("%H:%M")
+        if hhmm < "09:20" or hhmm > p["rv_last_sell_time"]:
+            return "outside sell-first hours"
+        if get_state("paused", False):
+            return "paused"
+        if lm != "SHADOW" and get_state("halted", False):
+            return "halted"
+        if best_ask and (best_ask - best_bid) / best_bid * 100 > p["max_spread_pct"]:
+            return f"spread {best_bid}/{best_ask} wider than {p['max_spread_pct']}%"
+        return None
+
+    def _free_held(self, lm):
+        """Held shares not already out (lent) or being sold for a lot target."""
+        held = sum(l["open_qty"] for l in open_lots(self.mode))
+        busy = sum(o["qty"] - (o["filled_qty"] or 0) for o in active_orders(self.mode, side="SELL")
+                   if o["kind"] not in RV_KINDS)
+        out = lent_qty(self.mode) + (lent_qty("SHADOW") if lm == "SHADOW" else 0)
+        return held, held - out - busy
+
+    def _open_sell_first(self, ts, p, src, qty, best_bid, detail, lm):
+        if lm == "SHADOW":
+            px = self._walk(self._bids, qty) or best_bid
+            tgt, stop = self._levels(src, px, p)
+            with db.tx() as c:
+                c.execute("INSERT INTO swing_reverse(mode, qty, open_qty, sell_px, target, stop, opened_at, charges, src) "
+                          "VALUES('SHADOW',?,?,?,?,?,?,?,?)",
+                          (qty, qty, px, tgt, stop, ts, leg_charges(qty * px, "SELL", "DELIVERY",
+                                                                     p["brokerage_per_order"]), src))
+            event("RV_SHADOW", f"{src} would SELL {qty} held shares @ {px:.2f} ({detail}); buy back at {tgt:.2f} "
+                               f"or stop {stop:.2f} – log only, nothing sent", ts)
+            return True, None
+        oid, err = self._place(ts, "SELL", qty, best_bid, RV_SELL, {"why": "RV_SELL", "detail": detail, "src": src},
+                               p=p, market=True)
+        return bool(oid), err
+
     def _rv_try_sell(self, now, ts, p, bids, asks, ltp, vwap, rsi, rsi_p, best_bid, best_ask):
         ok, detail, ratio = sr.reverse_signal(p, bids, asks, ltp, vwap, rsi, rsi_p)
         if not p.get("rv_enabled"):
@@ -945,48 +1017,84 @@ class SwingBot:
         self.rv_note = detail
         if not ok:
             return
-        hhmm = now.strftime("%H:%M")
-        why = None
-        if hhmm < "09:20" or hhmm > p["rv_last_sell_time"]:
-            why = "outside sell-first hours"
-        elif get_state("paused", False):
-            why = "paused"
-        elif self.last_rv and (now - self.last_rv).total_seconds() < p["rv_gap_sec"]:
+        if self.last_rv and (now - self.last_rv).total_seconds() < p["rv_gap_sec"]:
             return                                          # pacing, not a block
-        elif len(open_legs(self.mode)) + len(active_orders(self.mode, kind=RV_SELL)) >= p["rv_max_open"]:
-            why = f"{int(p['rv_max_open'])} sell-first trades already open"
-        elif best_ask and (best_ask - best_bid) / best_bid * 100 > p["max_spread_pct"]:
-            why = f"spread {best_bid}/{best_ask} wider than {p['max_spread_pct']}%"
+        lm = self._leg_mode("BOOK", p)
+        n_open = sum(1 for l in open_legs(lm) if (l.get("src") or "BOOK") == "BOOK") + \
+            sum(1 for o in active_orders(self.mode, kind=RV_SELL) if _meta(o).get("src", "BOOK") == "BOOK")
+        why = self._sell_room(now, p, best_bid, best_ask, lm)
+        if not why and n_open >= p["rv_max_open"]:
+            why = f"{int(p['rv_max_open'])} down-move trades already open"
         if why:
             self.rv_note = f"{detail} – {why}"
             return
-        held = sum(l["open_qty"] for l in open_lots(self.mode))
-        busy = sum(o["qty"] - (o["filled_qty"] or 0) for o in active_orders(self.mode, side="SELL")
-                   if o["kind"] not in RV_KINDS)
-        room = min(int(held * p["rv_max_lent_pct"] / 100) - lent_qty(self.mode), held - lent_qty(self.mode) - busy)
+        held, free = self._free_held(lm)
+        out = lent_qty(lm) if lm == "SHADOW" else lent_qty(self.mode)
+        room = min(int(held * p["rv_max_lent_pct"] / 100) - out, free)
         qty, note = sr.reverse_qty(p, ratio, bids, best_bid, max(0, room))
         if qty < 1:
             self.rv_note = f"{detail} – {note}"
             return
         self.last_rv = now
-        if self.mode == "LIVE" and not p.get("rv_live"):
-            event("RV_SHADOW", f"would SELL {qty} held shares @ ≈{best_bid} ({detail}, {note}); buy back at "
-                               f"{_tick_down(best_bid * (1 - p['rv_target_pct'] / 100), p['tick']):.2f} or stop "
-                               f"{_tick_up(best_bid * (1 + p['rv_stop_pct'] / 100), p['tick']):.2f} – shadow mode, "
-                               f"nothing sent", ts)
-            self.rv_note = f"{detail} – shadow: would sell {qty}"
+        done, err = self._open_sell_first(ts, p, "BOOK", qty, best_bid, f"{detail}, {note}", lm)
+        self.rv_note = f"{detail} – " + (("log only: " if lm == "SHADOW" else "sold ") + str(qty) if done else err)
+
+    def _churn_try_sell(self, now, ts, p, ltp, best_bid, best_ask):
+        if not p.get("ch_enabled"):
+            self.ch_note = None
             return
-        oid, err = self._place(ts, "SELL", qty, best_bid, RV_SELL, {"why": "RV_SELL", "detail": detail}, p=p, market=True)
-        self.rv_note = f"{detail} – {'sold ' + str(qty) if oid else err}"
+        self.ch_low = ltp if not self.ch_low else min(self.ch_low, ltp)
+        lm = self._leg_mode("CHURN", p)
+        mine = [l for l in open_legs(lm) if l.get("src") == "CHURN"]
+        pending = [o for o in active_orders(self.mode, kind=RV_SELL) if _meta(o).get("src") == "CHURN"]
+        top = max([l["sell_px"] for l in mine] + [o["limit_px"] for o in pending], default=None)
+        ok, detail = sr.churn_signal(p, ltp, self.ch_low, top, self._ratio)
+        self.ch_note = detail
+        if not ok or pending:
+            return
+        why = self._sell_room(now, p, best_bid, best_ask, lm)
+        if not why and len(mine) >= p["ch_max_levels"]:
+            why = f"{int(p['ch_max_levels'])} churn sells already open"
+        held, free = self._free_held(lm)
+        out = sum(l["open_qty"] for l in mine)
+        room = min(int(held * p["ch_max_float_pct"] / 100) - out, free)
+        floor_px = best_bid * (1 - p["max_spread_pct"] / 100)
+        offered = sum(int(q or 0) for px, q, *_ in (self._bids or []) if px and px >= floor_px - 1e-9)
+        qty = min(int(p["ch_qty"]), room, offered)
+        if not why and qty < min(10, int(p["ch_qty"])):
+            why = f"only {max(qty, 0)} shares free/bid"
+        if why:
+            self.ch_note = f"{detail} – {why}"
+            return
+        done, err = self._open_sell_first(ts, p, "CHURN", qty, best_bid, detail, lm)
+        self.ch_note = f"{detail} – " + (("log only: " if lm == "SHADOW" else "sold ") + str(qty) if done else err)
+
+    def _leg_closed(self, leg, px):
+        if (leg.get("src") or "BOOK") == "CHURN":
+            self.ch_low = px                     # measure the next bounce from the buy-back price
 
     def _rv_manage(self, now, ts, p):
         """Buy back each open sell-first trade at its target, its stop, or at rv_cover_time."""
+        ask = self._asks[0][0] if self._asks else None
+        hhmm = now.strftime("%H:%M")
+        if self.mode == "LIVE":                  # log-only legs: closed at the real ask, nothing sent
+            for leg in open_legs("SHADOW"):
+                cost = self._walk(self._asks, leg["open_qty"]) if self._asks else None
+                why = "EOD" if leg["opened_at"][:10] < ts[:10] else sr.reverse_exit(p, leg, ask, cost, hhmm)
+                if not why:
+                    continue
+                px = cost or ask or self._ltp
+                ch = leg_charges(leg["open_qty"] * px, "BUY", "DELIVERY", p["brokerage_per_order"])
+                with db.tx() as c:
+                    c.execute("UPDATE swing_reverse SET open_qty=0, cover_value=cover_value+?, charges=charges+?, "
+                              "closed_at=?, exit_reason=? WHERE id=?", (leg["open_qty"] * px, ch, ts, why, leg["id"]))
+                event("RV_SHADOW", f"{leg.get('src') or 'BOOK'} would BUY BACK {leg['open_qty']} @ {px:.2f} ({why}) "
+                                   f"→ ₹{leg['open_qty'] * (leg['sell_px'] - px):,.0f} before charges – log only", ts)
+                self._leg_closed(leg, px)
         legs = open_legs(self.mode)
         if not legs:
             return
         working = {o["rv_id"] for o in active_orders(self.mode, kind=RV_COVER)}
-        ask = self._asks[0][0] if self._asks else None
-        hhmm = now.strftime("%H:%M")
         for leg in legs:
             if leg["id"] in working:
                 continue
@@ -1006,26 +1114,25 @@ class SwingBot:
         if qty <= 0:
             return
         if o["kind"] == RV_SELL:
+            src = _meta(o).get("src") or "BOOK"
             ch = leg_charges(qty * px, "SELL", "DELIVERY", p["brokerage_per_order"])
             leg = db.row("SELECT * FROM swing_reverse WHERE id=?", (o["rv_id"],)) if o.get("rv_id") else None
             with db.tx() as c:
                 if leg:
                     n = leg["qty"] + qty
                     avg = (leg["sell_px"] * leg["qty"] + px * qty) / n
+                    tgt, stop = self._levels(src, avg, p)
                     c.execute("UPDATE swing_reverse SET qty=?, open_qty=open_qty+?, sell_px=?, target=?, stop=?, "
-                              "charges=charges+? WHERE id=?",
-                              (n, qty, avg, _tick_down(avg * (1 - p["rv_target_pct"] / 100), p["tick"]),
-                               _tick_up(avg * (1 + p["rv_stop_pct"] / 100), p["tick"]), ch, leg["id"]))
+                              "charges=charges+? WHERE id=?", (n, qty, avg, tgt, stop, ch, leg["id"]))
                     rid = leg["id"]
                 else:
-                    c.execute("INSERT INTO swing_reverse(mode, qty, open_qty, sell_px, target, stop, opened_at, charges) "
-                              "VALUES(?,?,?,?,?,?,?,?)",
-                              (o["mode"], qty, qty, px, _tick_down(px * (1 - p["rv_target_pct"] / 100), p["tick"]),
-                               _tick_up(px * (1 + p["rv_stop_pct"] / 100), p["tick"]), ts, ch))
+                    tgt, stop = self._levels(src, px, p)
+                    c.execute("INSERT INTO swing_reverse(mode, qty, open_qty, sell_px, target, stop, opened_at, charges, src) "
+                              "VALUES(?,?,?,?,?,?,?,?,?)", (o["mode"], qty, qty, px, tgt, stop, ts, ch, src))
                     rid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
                 c.execute("UPDATE swing_orders SET rv_id=? WHERE id=?", (rid, o["id"]))
             leg = db.row("SELECT * FROM swing_reverse WHERE id=?", (rid,))
-            event("FILL", f"{o['mode']} SELL-FIRST {qty} held shares @ {px:.2f} → #{rid}, buy back at "
+            event("FILL", f"{o['mode']} {src} SELL-FIRST {qty} held shares @ {px:.2f} → #{rid}, buy back at "
                           f"{leg['target']:.2f} (stop {leg['stop']:.2f})", ts)
             return
         leg = db.row("SELECT * FROM swing_reverse WHERE id=?", (o["rv_id"],))
@@ -1040,8 +1147,10 @@ class SwingBot:
             c.execute("UPDATE swing_reverse SET open_qty=?, cover_value=cover_value+?, charges=charges+?, "
                       "closed_at=?, exit_reason=? WHERE id=?",
                       (left, qty * px, ch, ts if left == 0 else None, why, leg["id"]))
-        event("FILL", f"{o['mode']} BOUGHT BACK {qty} @ {px:.2f} for sell-first #{leg['id']} ({why}) "
-                      f"profit ₹{qty * (leg['sell_px'] - px):,.0f} before charges", ts)
+        event("FILL", f"{o['mode']} BOUGHT BACK {qty} @ {px:.2f} for {leg.get('src') or 'BOOK'} sell-first "
+                      f"#{leg['id']} ({why}) profit ₹{qty * (leg['sell_px'] - px):,.0f} before charges", ts)
+        if left == 0:
+            self._leg_closed(leg, px)
 
     # ---- LIVE: order-book sync, exits, reconciliation
     def _live_sync(self, now, ts, p, force=False):
@@ -1307,12 +1416,14 @@ def main(argv=None):
     else:
         hb = get_state("heartbeat") or {}
         print(json.dumps({"mode": current_mode(), "live_gate": live_gate(),
-                          "heartbeat": {k: hb.get(k) for k in ("ts", "ltp", "rsi", "block", "scalp", "reverse", "sells")},
+                          "heartbeat": {k: hb.get(k) for k in ("ts", "ltp", "rsi", "block", "scalp", "reverse", "churn", "sells")},
                           "paused": bool(get_state("paused", False)), "halted": bool(get_state("halted", False)),
                           "recon": get_state("recon"),
                           "limits": {k: params()[k] for k in ("capital", "live_max_capital", "sw_underwater_cap",
                                                                "sw_floor_price", "last_buy_time", "qty_min", "qty_max",
-                                                               "live_max_qty_per_order", "rv_enabled", "rv_live")},
+                                                               "live_max_qty_per_order", "rv_enabled", "rv_live",
+                                                               "ch_enabled", "ch_live", "ch_bounce_pct", "ch_step_pct",
+                                                               "ch_target_pct", "ch_qty", "ch_max_levels")},
                           "recent_blocks": [r["msg"] for r in db.rows(
                               "SELECT msg FROM swing_events WHERE kind IN ('REJECT','MISMATCH','SESSION','ERROR','WARN') "
                               "ORDER BY id DESC LIMIT 8")],

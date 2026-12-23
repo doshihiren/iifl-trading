@@ -129,8 +129,22 @@ const LABELS = {
   rv_need_below_vwap: '▼ Needs price < VWAP (1/0)', rv_qty_min: '▼ Min shares per sell-first', rv_qty_max: '▼ Max shares per sell-first',
   rv_target_pct: '▼ Buy back % lower (profit)', rv_stop_pct: '▼ Buy back if % higher (stop)',
   rv_max_lent_pct: '▼ Max % of held shares sold first', rv_max_open: '▼ Max open sell-first trades',
-  rv_gap_sec: '▼ 1 sell-first every (s)', rv_last_sell_time: '▼ No sell-first after (HH:MM)', rv_cover_time: '▼ Buy back everything from (HH:MM)'};
+  rv_gap_sec: '▼ 1 sell-first every (s)',
+  ch_enabled: '⇅ Churn on (1) / off (0)', ch_live: '⇅ Churn LIVE: real orders (1) / log + score only (0)',
+  ch_bounce_pct: '⇅ Sell when price is % above the low', ch_step_pct: '⇅ Next sell at least % above the last',
+  ch_target_pct: '⇅ Buy back % lower (profit)', ch_stop_pct: '⇅ Buy back if % higher (runaway stop)',
+  ch_qty: '⇅ Shares per churn sell', ch_max_levels: '⇅ Max open churn sells', ch_max_float_pct: '⇅ Max % of held shares in churn',
+  ch_skip_bid_x: '⇅ Skip sell if top-5 bid ≥ x × ask (0 = off)', rv_last_sell_time: '▼ No sell-first after (HH:MM)', rv_cover_time: '▼ Buy back everything from (HH:MM)'};
 let S = null, TAB = 'events', built = false;
+
+function legTile(title, real, cfg, sh) {
+  if (!cfg.enabled && !real.closed && !real.open && !sh.closed) return '';
+  const logOnly = S.mode === 'LIVE' && !cfg.live;
+  const x = logOnly ? sh : real;
+  return `<div><span>${title}${logOnly ? ' · LOG ONLY' : ''}</span><b class="${cls(x.net)}">${rs(x.net)}</b>` +
+    `<span>after charges · ${x.closed} closed (${x.wins} won) · ${x.open} open${x.out_qty ? ' · ' + n(x.out_qty) + ' sh out' : ''}` +
+    `${logOnly ? ' · would-have score, nothing sent' : ''}</span></div>`;
+}
 
 async function api(url, body) {
   const r = await fetch(url, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {});
@@ -170,6 +184,7 @@ function render() {
     (h.total_bid_qty ? `<span class="pill">Total bid ${n(h.total_bid_qty)} / ask ${n(h.total_ask_qty)}</span>` : '') +
     (h.block ? `<span class="pill warn">Last buy signal skipped: ${esc(h.block)}</span>` : '') +
     (h.sells ? `<span class="pill">Sells: ${esc(h.sells)}</span>` : '') +
+    (h.churn ? `<span class="pill ${/sold|log only/.test(h.churn) ? 'ok' : ''}">Churn: ${esc(h.churn)}</span>` : '') +
     (h.reverse ? `<span class="pill ${/x$|sold|would/.test(h.reverse) ? 'ok' : ''}">Down-move: ${esc(h.reverse)}</span>` : '');
   $('pauseBtn').className = S.paused ? 'go' : 'stop';
   $('pauseBtn').textContent = S.paused ? '▶ Allow new buys' : '⏸ Pause new buys';
@@ -181,7 +196,8 @@ function render() {
     <div><span>Wall trades</span><b class="${cls(s.by_kind.WALL.gross)}">${rs(s.by_kind.WALL.gross)}</b><span>${s.by_kind.WALL.closed} closed · ${s.by_kind.WALL.open} open · before charges</span></div>
     <div><span>Wall-traded buys</span><b class="${cls(s.by_kind.WALLHIT.gross)}">${rs(s.by_kind.WALLHIT.gross)}</b><span>${s.by_kind.WALLHIT.closed} closed · ${s.by_kind.WALLHIT.open} open</span></div>
     <div><span>Scalp trades</span><b class="${cls(s.by_kind.SCALP.gross)}">${rs(s.by_kind.SCALP.gross)}</b><span>${s.by_kind.SCALP.closed} closed · ${s.by_kind.SCALP.open} open · before charges</span></div>
-    <div><span>Down-move trades (sell first, buy back)</span><b class="${cls(s.reverse.gross)}">${rs(s.reverse.gross)}</b><span>${s.reverse.enabled ? (S.mode === 'LIVE' && !s.reverse.live ? 'LOG ONLY · ' : '') + s.reverse.closed + ' closed (' + s.reverse.wins + ' won) · ' + s.reverse.open + ' open' + (s.reverse.lent_qty ? ' · ' + n(s.reverse.lent_qty) + ' sh out' : '') : 'off'}</span></div>
+    ${legTile('Churn (sell rise, buy dip)', s.sell_first.CHURN, s.churn, s.shadow.CHURN)}
+    ${legTile('Down-move (sell-heavy book)', s.sell_first.BOOK, s.reverse, s.shadow.BOOK)}
     <div><span>Unrealised (open lots)</span><b class="${cls(s.unrealized)}">${rs(s.unrealized)}</b></div>
     <div><span>Underwater lots</span><b class="${uwPct > 80 ? 'neg' : ''}">${rs(s.underwater)}</b><span>cap ${rs(s.underwater_cap)} · ${uwPct.toFixed(0)}%</span></div>
     <div><span>Open lots / shares</span><b>${s.open_lots} / ${n(s.open_qty)}</b><span>${s.closed_lots} closed</span></div>`;

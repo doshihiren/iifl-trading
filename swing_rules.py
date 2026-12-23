@@ -80,6 +80,19 @@ DEFAULTS = {
     "rv_gap_sec": 20,              # at most one sell-first order per this many seconds
     "rv_last_sell_time": "14:45",  # no new sell-first after this (HH:MM)
     "rv_cover_time": "15:10",      # everything still open is bought back from this time
+    # ---- churn (23 Dec 2026): use held shares as a float. SELL a slice each time the
+    #      price bounces up, BUY it back on the dip. Ladder: each further sell only
+    #      higher than the last. Same hours / buy-back time as down-move trades.
+    "ch_enabled": 0,
+    "ch_live": 0,                  # in LIVE: 0 = log + score only (shadow), 1 = real orders
+    "ch_bounce_pct": 0.5,          # sell when price is this % above the low since the last churn buy-back
+    "ch_step_pct": 0.5,            # each further open sell at least this % above the highest open one
+    "ch_target_pct": 0.5,          # buy back this % below the sell
+    "ch_stop_pct": 2.0,            # buy back if price runs this % above the sell (runaway guard)
+    "ch_qty": 100,                 # shares per churn sell
+    "ch_max_levels": 5,            # open churn sells at once
+    "ch_max_float_pct": 25.0,      # at most this % of held shares out in churn at once
+    "ch_skip_bid_x": 3.0,          # do not sell into a book with top-5 bid >= x * ask (breakout); 0 = off
 }
 
 
@@ -256,3 +269,22 @@ def reverse_exit(p, leg, ask, cost, hhmm):
     if hhmm >= p["rv_cover_time"]:
         return "EOD"
     return None
+
+
+# ---------------------------------------------------------------- churn
+def churn_signal(p, ltp, low, top_open_sell, bid_ask_ratio):
+    """Sell a slice of held shares on a bounce. Returns (ok, detail).
+    low: lowest price since the last churn buy-back (or session start);
+    top_open_sell: highest sell price of churn trades still open, or None."""
+    if not p.get("ch_enabled"):
+        return False, "churn off"
+    if not ltp or not low:
+        return False, "waiting for prices"
+    up = (ltp / low - 1) * 100
+    if up < p["ch_bounce_pct"] - 1e-9:
+        return False, f"{up:.2f}% above low {low} (need {p['ch_bounce_pct']}%)"
+    if top_open_sell and ltp < top_open_sell * (1 + p["ch_step_pct"] / 100) - 1e-9:
+        return False, f"next sell from {top_open_sell * (1 + p['ch_step_pct'] / 100):.2f} (ladder)"
+    if p.get("ch_skip_bid_x") and bid_ask_ratio >= p["ch_skip_bid_x"]:
+        return False, f"buyers {bid_ask_ratio:.1f}x sellers – possible breakout, not selling"
+    return True, f"bounce {up:.2f}% off {low}"

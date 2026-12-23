@@ -227,3 +227,115 @@ class TestLiveReverse(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+CH = {"rv_enabled": 0, "ch_enabled": 1, "ch_bounce_pct": 0.5, "ch_step_pct": 0.5, "ch_target_pct": 0.5,
+      "ch_qty": 100, "ch_max_levels": 3, "sc_enabled": 0, "wh_enabled": 0, "live_sync_sec": 0,
+      "resting_targets": 0}
+FLAT = lambda px: ([(round(px - 0.01, 2), 5000)], [(px, 5000)])   # noqa: E731  balanced book, bid just below
+
+
+class TestChurnPaper(Base):
+    def setUp(self):
+        super().setUp()
+        sb.set_state("params", dict(CH))
+
+    def churn(self):
+        return [l for l in self.legs() if l["src"] == "CHURN"]
+
+    def test_sells_on_bounce_buys_back_on_dip(self):
+        self.q(78.00, *FLAT(78.00))                      # low 78.00
+        self.q(78.30, *FLAT(78.30))                      # +0.38%: not yet
+        self.assertEqual(self.churn(), [])
+        self.q(78.40, *FLAT(78.40))                      # +0.51%: sell 100 @ bid 78.39
+        leg = self.churn()[0]
+        self.assertEqual((leg["qty"], leg["sell_px"], leg["target"]), (100, 78.39, 77.99))
+        self.q(78.0, [(77.98, 5000)], [(77.99, 5000)])   # ask at target → bought back
+        leg = self.churn()[0]
+        self.assertEqual((leg["open_qty"], leg["exit_reason"]), (0, "TARGET"))
+        self.assertAlmostEqual(self.bot.ch_low, 77.99)   # next bounce measured from the buy-back
+        self.assertEqual(db.row("SELECT open_qty FROM swing_lots")["open_qty"], 2000)
+
+    def test_ladder_sells_higher_only_and_caps_levels(self):
+        self.q(78.00, *FLAT(78.00))
+        for px in (78.40, 78.50, 78.80, 79.20, 79.60, 80.00):
+            self.q(px, *FLAT(px))
+        sells = sorted(l["sell_px"] for l in self.churn())
+        self.assertEqual(len(sells), 3)                  # ch_max_levels
+        self.assertEqual(sells, [78.39, 78.79, 79.19])   # 78.50 skipped: not 0.5% above 78.39
+
+    def test_no_sell_into_breakout_book(self):
+        self.q(78.00, *FLAT(78.00))
+        self.q(78.40, [(78.39, 50000)], [(78.40, 5000)])   # buyers 10x
+        self.assertEqual(self.churn(), [])
+        self.assertIn("breakout", self.bot.ch_note)
+
+    def test_float_cap(self):
+        sb.set_state("params", {**CH, "ch_qty": 400, "ch_max_float_pct": 25, "ch_max_levels": 10})
+        self.q(78.00, *FLAT(78.00))
+        for px in (78.40, 78.80, 79.20, 79.60):
+            self.q(px, [(round(px - 0.01, 2), 5000)], [(px, 5000)])
+        self.assertEqual(sum(l["open_qty"] for l in self.churn()), 500)   # 25% of 2,000
+
+
+class TestChurnShadowLive(Base):
+    mode = "LIVE"
+    def extra(self):
+        import config
+        self._cfg = (config.LIVE_TRADING, config.IIFL_TRADING_IP_AUTHORIZED)
+        config.LIVE_TRADING = config.IIFL_TRADING_IP_AUTHORIZED = True
+        sb.set_state("live_mode", True)
+
+    def tearDown(self):
+        import config
+        config.LIVE_TRADING, config.IIFL_TRADING_IP_AUTHORIZED = self._cfg
+        sb.set_state("live_mode", False)
+        super().tearDown()
+
+    def params_extra(self):
+        return {**CH, "live_max_capital": 1_000_000}
+
+    def setUp(self):
+        super().setUp()
+        sb.set_state("params", {**CH, "live_max_capital": 1_000_000})
+
+    def test_log_only_is_scored_and_sends_nothing(self):
+        self.q(78.00, *FLAT(78.00))
+        self.q(78.40, *FLAT(78.40))
+        self.q(78.0, [(77.98, 5000)], [(77.99, 5000)])
+        self.assertEqual([o for o in self.iifl.sent if o["orderType"] == "MARKET"], [])
+        s = sb.summary(77.99, "LIVE")["shadow"]["CHURN"]
+        self.assertEqual((s["closed"], s["wins"]), (1, 1))
+        self.assertAlmostEqual(s["gross"], 40.0)
+        self.assertLess(s["net"], s["gross"])           # charges counted
+        self.assertEqual(sb.summary(77.99, "LIVE")["sell_first"]["CHURN"]["closed"], 0)   # nothing real
+
+    def test_live_churn_sends_real_orders(self):
+        sb.set_state("params", {**CH, "ch_live": 1, "live_max_capital": 1_000_000})
+        self.q(78.00, *FLAT(78.00))
+        self.q(78.40, *FLAT(78.40))
+        o = self.iifl.sent[-1]
+        self.assertEqual((o["transactionType"], o["orderType"], int(o["quantity"])), ("SELL", "MARKET", 100))
+        self.iifl.fill(f"IIFL{self.iifl.n}", 100, 78.39)
+        self.q(78.40, *FLAT(78.40))
+        leg = self.legs()[0]
+        self.assertEqual((leg["mode"], leg["src"], leg["open_qty"]), ("LIVE", "CHURN", 100))
+
+
+class TestChurnBacktest(unittest.TestCase):
+    def test_choppy_day_wins_trending_day_stops(self):
+        import math
+        import churn_backtest as cb
+        rows = []
+        for i in range(360):
+            m = 9 * 60 + 15 + i
+            px = 79 + 0.6 * math.sin(i / 15)
+            rows.append({"ts": f"2026-12-22 {m // 60:02d}:{m % 60:02d}", "open": round(px, 2), "high": round(px + .05, 2),
+                         "low": round(px - .05, 2), "close": round(px + .01, 2)})
+        P = {"bounce": 0.5, "step": 0.5, "target": 0.5, "stop": 2.0, "qty": 100, "levels": 5, "float_pct": 25,
+             "last_sell": "14:45", "cover": "15:10"}
+        t = cb.run_day(rows, P, 11853)
+        self.assertTrue(t and not any(w == "STOP" for *_, w in t))
+        self.assertGreater(cb.score(t)[1], 0)
+        up = [dict(r, **{k: r[k] + i * 0.01 for k in ("open", "high", "low", "close")}) for i, r in enumerate(rows)]
+        self.assertLess(cb.score(cb.run_day(up, P, 11853))[0], 0)
