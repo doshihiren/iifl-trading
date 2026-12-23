@@ -6,6 +6,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import alpha_engine
+import alpha_fo
 
 IST = ZoneInfo("Asia/Kolkata")
 UNIVERSE = ("RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS", "SBIN", "LT", "AXISBANK")
@@ -83,7 +84,12 @@ def action(s, name, body):
         s["settings"]=clean
         risk(s)
     elif name=="engines":
-        raise ValueError("Only equity momentum is enabled; other engines not implemented.")
+        en=body.get("enabled")
+        if not isinstance(en,list) or len(en)!=len(alpha_fo.ENGINES) or not all(isinstance(x,bool) for x in en):
+            raise ValueError("enabled must be a list of 7 true/false values")
+        s["enabled"]=en
+        on=[alpha_fo.ENGINES[i] for i,x in enumerate(en) if x]
+        event(s,"Engines updated",(", ".join(on) or "derivatives engines off")+" · paper only, real-quote fills")
     elif name in ("reset","step"):
         raise ValueError("Replay/reset disabled for the paper competition ledger")
     else:
@@ -143,7 +149,7 @@ def exit_position(s,p,q,reason,now):
         if p["id"] not in s["exit_requested"]: s["exit_requested"].append(p["id"])
 
 
-def cycle(s, quotes, now, market_open, calendar_known=True):
+def cycle(s, quotes, now, market_open, calendar_known=True, fo=None):
     """A tick updates the paper ledger, without any broker order calls."""
     s["heartbeat"]=stamp(now)
     day=now.astimezone(IST).date().isoformat()
@@ -216,7 +222,7 @@ def cycle(s, quotes, now, market_open, calendar_known=True):
     risk(s)
     if s["running"] and not s["halt"] and calendar_known and "09:20"<=t<"14:55" and s["sessions_seen"]<=s["settings"]["sessions"] and not s["exit_requested"]:
         for _,sym,q in sorted(candidates,reverse=True):
-            if len(s["positions"])>=3:break
+            if sum(1 for x in s["positions"] if x.get("kind")!="FO")>=3:break
             if any(p["sym"]==sym for p in s["positions"]) or now.timestamp()-s["last_entry"].get(sym,0)<300:continue
             eq=alpha_engine.equity(s)
             free=eq-sum(p["margin"] for p in s["positions"])
@@ -233,4 +239,14 @@ def cycle(s, quotes, now, market_open, calendar_known=True):
             event(s,sym+" · Paper buy",f"{qty} @ {px:.2f}; stop {p['stop_px']:.2f}, target {p['target_px']:.2f}","green")
             risk(s)
             if not s["running"]:break
+    if fo is not None:
+        def new_id():
+            pid=s["next_id"];s["next_id"]+=1;return pid
+        size_factor=max(.25,1-s["max_drawdown"]/max(1,s["settings"]["dd"])) if s["settings"]["dynamic"] else 1
+        alpha_fo.cycle(s,dict(now=now.astimezone(IST),t=t,quotes=fo.get("quotes",{}),eq_quotes=good,
+            contracts=fo.get("contracts",{}),stamp=stamp(now),new_id=new_id,profile=s["settings"]["profile"],
+            can_enter=bool(s["running"] and not s["halt"] and calendar_known and s["sessions_seen"]<=s["settings"]["sessions"]),
+            event=lambda a,b,c="muted":event(s,a,b,c),equity=lambda:alpha_engine.equity(s),size_factor=size_factor,
+            free=lambda:alpha_engine.equity(s)-sum(p["margin"] for p in s["positions"])))
+        risk(s)
     s["history"]=(s["history"]+[[stamp(now),round(alpha_engine.equity(s),2)]])[-600:]

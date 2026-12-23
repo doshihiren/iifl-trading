@@ -44,6 +44,48 @@ def fetch(symbol):
         return symbol,None
 
 
+_FO = {"day": None, "fo": [], "cur": []}
+
+
+def fo_inputs(state, now):
+    """Contracts + real quotes for the derivatives engines (only when one is on or a position is open)."""
+    import alpha_fo
+    import instruments
+    from market_data import market_quote
+    held = [lg for p in state.get("positions", []) if p.get("kind") == "FO" for lg in p.get("struct", [])
+            if lg.get("exchange") != "NSEEQ"]
+    if not any(state.get("enabled") or []) and not held:
+        return None
+    today = now.date()
+    if _FO["day"] != today:
+        fo = instruments.get_contracts("NSEFO")
+        _FO["fo"] = [r for r in fo if str(r.get("underlyingInstrumentSymbol", "")).upper() == "NIFTY"]
+        try:
+            _FO["cur"] = [r for r in instruments.get_contracts("NSECURR")
+                          if str(r.get("underlyingInstrumentSymbol", "")).upper() == "USDINR"
+                          and r.get("instrumentType") == "FUTCURR"]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("NSECURR contracts unavailable (%s)", type(exc).__name__)
+            _FO["cur"] = []
+        _FO["day"] = today
+    fwd = (state.get("fo") or {}).get("fwd")
+    contracts = alpha_fo.select_contracts(_FO["fo"], _FO["cur"], today, fwd)
+    wanted = {m["iid"]: m["exchange"] for m in contracts.values()}
+    wanted.update({lg["iid"]: lg["exchange"] for lg in held})
+
+    def one(item):
+        iid, ex = item
+        try:
+            st, body = market_quote(iid, exchange=ex)
+            return iid, alpha_fo.parse(body, now.timestamp()) if st == 200 else None
+        except Exception as exc:  # noqa: BLE001
+            log.warning("FO quote %s unavailable (%s)", iid, type(exc).__name__)
+            return iid, None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        quotes = {k: v for k, v in pool.map(one, wanted.items()) if v}
+    return {"quotes": quotes, "contracts": contracts}
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--db",default=PAPER_DB)
@@ -67,10 +109,17 @@ def main():
                 now=datetime.now(IST)
                 active=market_calendar.market_open(now)
                 quotes=dict(pool.map(fetch,alpha_paper.UNIVERSE)) if active else {}
+                fo=None
+                if active:
+                    try:
+                        fo=fo_inputs(alpha_paper.access(args.db),now)
+                    except Exception as exc:
+                        log.warning("Derivatives inputs unavailable (%s)",type(exc).__name__)
                 now=datetime.now(IST)
                 active=active and market_calendar.market_open(now)
-                state=alpha_paper.access(args.db,lambda s:alpha_paper.cycle(s,quotes,now,active,market_calendar.calendar_known(now.date())))
-                log.info("%s | armed=%s | open=%s | closed=%s | equity=%.2f",state["worker_status"],state["running"],len(state["positions"]),len(state["closed"]),state["equity"])
+                state=alpha_paper.access(args.db,lambda s:alpha_paper.cycle(s,quotes,now,active,market_calendar.calendar_known(now.date()),fo))
+                log.info("%s | armed=%s | open=%s | closed=%s | equity=%.2f | fo=%s",state["worker_status"],state["running"],len(state["positions"]),len(state["closed"]),state["equity"],
+                         "; ".join(f"{i}:{n}" for i,n in ((state.get("fo") or {}).get("notes") or {}).items())[:300])
             except Exception as exc:
                 log.error("Worker cycle failed (%s)",type(exc).__name__)
                 if args.once:raise
