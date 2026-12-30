@@ -1,7 +1,11 @@
 """Awelion Alpha – LIVE execution for selected strategies (REAL IIFL ORDERS).
 
-Only engines in LIVE_CAPABLE can go live; today that is engine 1, Option momentum (long ATM call or
-put, so the most a trade can lose is the premium paid).
+Only engines in LIVE_CAPABLE can go live: Option momentum (one bought option), Protected futures (bought
+option + future) and Gamma scalping (bought call + put, hedged with futures).
+Multi-leg rules: bought options (protection) are sent and filled FIRST; futures go out only after that,
+sized to what actually filled; if the futures leg does not fill, the protection is sold again (unwind).
+Exits close the futures (risk) leg first and the bought options last. Gamma's futures hedges follow the
+paper engine's hedges, scaled to the live size.
 
 How it works
   * The paper engine keeps making every decision. When an armed engine opens a paper position, a live
@@ -32,12 +36,13 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
-LIVE_CAPABLE = {1: "Option momentum"}
-MAX_LIVE_OPEN = 1
+LIVE_CAPABLE = {0: "Protected futures", 1: "Option momentum", 3: "Gamma scalping"}
+MAX_LIVE_OPEN = 2                 # live structures open at once, all strategies together
 ENTRY_TTL, EXIT_TTL, UNKNOWN_TTL = 30, 20, 90
 MAX_EXIT_ATTEMPTS = 5
 PRODUCT = "INTRADAY"
 ACTIVE = ("NEW", "SENDING", "WORKING", "UNKNOWN", "CANCEL_REQ")
+DONE = ("CLOSED", "FAILED")
 
 
 def default():
@@ -69,17 +74,25 @@ def _tick(px, tick, up):
     return round((math.ceil(n - 1e-9) if up else math.floor(n + 1e-9)) * tick, 2)
 
 
-def buy_limit(ask, tick):
-    return _tick(ask + max(2 * tick, ask * .005), tick, True)
+def _buffer(px, tick, kind):
+    return max(2 * tick, px * (.0005 if kind == "XX" else .005))     # futures 0.05 %, options 0.5 %
 
 
-def sell_limit(bid, tick):
-    return max(tick, _tick(bid - max(2 * tick, bid * .005), tick, False))
+def buy_limit(ask, tick, kind="CE"):
+    return _tick(ask + _buffer(ask, tick, kind), tick, True)
+
+
+def sell_limit(bid, tick, kind="CE"):
+    return max(tick, _tick(bid - _buffer(bid, tick, kind), tick, False))
 
 
 def event(s, title, detail, color="muted"):
     import alpha_engine
     alpha_engine.event(s, "LIVE · " + title, detail, color)
+
+
+def _open_positions(lv):
+    return [p for p in lv["positions"] if p["state"] not in DONE]
 
 
 # ------------------------------------------------------------------ gates
@@ -100,9 +113,35 @@ def entry_block(s, engine):
         return "IIFL session expired"
     if lv["day_pnl"] <= -abs(lv["max_loss_day"]):
         return "daily live loss limit reached"
-    if sum(1 for p in lv["positions"] if p["state"] not in ("CLOSED", "FAILED")) >= MAX_LIVE_OPEN:
-        return "a live position is already open"
+    if any(p["engine"] == engine for p in _open_positions(lv)):
+        return "this strategy already has a live position"
+    if len(_open_positions(lv)) >= MAX_LIVE_OPEN:
+        return f"{MAX_LIVE_OPEN} live positions already open"
     return None
+
+
+# ------------------------------------------------------------------ legs
+def _phase(lg):
+    """1 = protection / bought options (sent first), 2 = futures (risk legs, sent after phase 1 fills)."""
+    return 2 if lg["type"] == "XX" else 1
+
+
+def _leg_fill(leg, signed, px):
+    """Apply a signed fill (+ bought / − sold) to a leg; realise P&L on any part that is closed."""
+    q = leg["qty"]
+    if q == 0 or (q > 0) == (signed > 0):
+        leg["entry"] = (leg["entry"] * abs(q) + px * abs(signed)) / (abs(q) + abs(signed)) if q else px
+    else:
+        closed = min(abs(q), abs(signed))
+        leg["realized"] += (px - leg["entry"]) * closed * (1 if q > 0 else -1)
+        if abs(signed) > abs(q):
+            leg["entry"] = px
+    leg["qty"] = q + signed
+
+
+def _leg_text(pos):
+    return " + ".join(f"{'Long' if lg['qty'] > 0 else 'Short'} {abs(lg['qty']) // lg['lot']} lot {lg['sym']}"
+                      for lg in pos["legs"] if lg["qty"])
 
 
 # ------------------------------------------------------------------ called from the paper engine (locked)
@@ -114,70 +153,123 @@ def on_paper_open(s, p, ctx):
         if lv["armed"].get(str(p["engine"])):
             event(s, "entry skipped", f"{p['name']}: {why} (paper trade still taken)", "amber")
         return
-    lg = next(x for x in p["struct"] if x["units"])
-    q = ctx["quotes"].get(lg["iid"])
-    if not q:
-        return
     lots = int(lv["lots"].get(str(p["engine"]), 1))
-    units = lots * lg["lot"]
-    lv["seq"] += 1
-    pos = {"id": p["id"], "engine": p["engine"], "name": p["name"], "sym": lg["sym"], "iid": lg["iid"],
-           "exchange": lg["exchange"], "lot": lg["lot"], "tick": lg["tick"], "want": units, "qty": 0, "entry": None,
-           "exit_qty": 0, "exit_value": 0.0, "state": "ENTRY_PENDING", "opened_at": ctx["stamp"], "closed_at": None,
-           "reason": None, "orders": [], "paper_entry": lg["entry"]}
+    legs = []
+    for i, lg in enumerate(p["struct"]):
+        want = lots * lg["lot"] if lg["units"] else 0                 # gamma's hedge leg starts flat
+        legs.append({"i": i, "sym": lg["sym"], "iid": lg["iid"], "exchange": lg["exchange"], "lot": lg["lot"],
+                     "tick": lg["tick"], "type": lg["type"], "side": lg["side"], "want": want, "qty": 0,
+                     "entry": 0.0, "realized": 0.0, "paper_units": lg["units"]})
+    pos = {"id": p["id"], "engine": p["engine"], "name": p["name"], "sym": p["sym"], "lots": lots, "legs": legs,
+           "state": "ENTRY_PENDING", "phase": 1, "opened_at": ctx["stamp"], "closed_at": None, "reason": None,
+           "orders": [], "fills": [], "unwind": False}
     lv["positions"].append(pos)
-    _new_order(lv, pos, "ENTRY", "BUY", units, buy_limit(q["ask"], lg["tick"]), ctx["stamp"])
+    remember_quotes(s, ctx["quotes"])
+    _send_phase(lv, s, pos, ctx["stamp"])
     p["live_twin"] = True
-    event(s, "entry order queued", f"{p['name']}: BUY {lots} lot(s) {lg['sym']} limit ≤ {lv['orders'][-1]['limit']:.2f}",
-          "green")
 
 
 def on_paper_close(s, p, reason, ctx):
     lv = L(s)
-    pos = next((x for x in lv["positions"] if x["id"] == p["id"] and x["state"] not in ("CLOSED", "FAILED")), None)
-    if not pos:
+    pos = next((x for x in _open_positions(lv) if x["id"] == p["id"]), None)
+    if pos:
+        pos["reason"] = reason
+        _request_exit(lv, s, pos, ctx["stamp"])
+
+
+def on_paper_hedge(s, p, ctx):
+    """Gamma scalping: move the live futures hedge to the paper hedge, scaled to the live size."""
+    lv = L(s)
+    pos = next((x for x in _open_positions(lv) if x["id"] == p["id"]), None)
+    if not pos or pos["state"] != "OPEN":
         return
-    pos["reason"] = reason
-    _request_exit(lv, s, pos, ctx["stamp"], ctx["quotes"])
+    fut = next((lg for lg in pos["legs"] if lg["type"] == "XX"), None)
+    opt = next((lg for lg in pos["legs"] if lg["type"] != "XX" and lg["paper_units"]), None)
+    pfut = next((lg for lg in p["struct"] if lg["type"] == "XX"), None)
+    if not fut or not opt or not pfut or not opt["paper_units"]:
+        return
+    ratio = abs(opt["qty"]) / opt["paper_units"]
+    target = int(round(pfut["side"] * pfut["units"] * ratio / fut["lot"])) * fut["lot"]
+    pending = sum((o["qty"] - o["filled"]) * (1 if o["side"] == "BUY" else -1)
+                  for o in lv["orders"] if o["pos_id"] == pos["id"] and o["leg"] == fut["i"] and o["status"] in ACTIVE)
+    diff = target - fut["qty"] - pending
+    if diff:
+        remember_quotes(s, ctx["quotes"])
+        _order_leg(lv, pos, fut, "H", "BUY" if diff > 0 else "SELL", abs(diff), ctx["stamp"])
+        event(s, "hedge order queued", f"{pos['name']}: {'BUY' if diff > 0 else 'SELL'} {abs(diff) // fut['lot']} "
+                                       f"lot {fut['sym']} (paper delta hedge)", "muted")
 
 
 def remember_quotes(s, quotes):
     lv = L(s)
-    for pos in lv["positions"]:
-        q = quotes.get(pos["iid"])
-        if q:
-            lv["quotes"][pos["iid"]] = [q["bid"], q["ask"]]
+    for pos in _open_positions(lv):
+        for lg in pos["legs"]:
+            q = quotes.get(lg["iid"])
+            if q:
+                lv["quotes"][lg["iid"]] = [q["bid"], q["ask"]]
 
 
-def _new_order(lv, pos, kind, side, qty, limit, stamp, attempt=1):
-    tag = f"AL{pos['id']}{'N' if kind == 'ENTRY' else 'X'}{attempt}"      # unique per order, saved before sending
-    lv["orders"].append({"tag": tag, "pos_id": pos["id"], "kind": kind, "side": side, "qty": int(qty), "limit": limit,
-                         "status": "NEW", "broker_id": None, "filled": 0, "avg": None, "applied": 0,
-                         "applied_value": 0.0, "created": stamp, "sent_at": None, "msg": "", "attempt": attempt})
+def _price(lv, lg, side):
+    bid, ask = (lv["quotes"].get(lg["iid"]) or [lg["entry"] or 0, lg["entry"] or 0])
+    return buy_limit(ask, lg["tick"], lg["type"]) if side == "BUY" else sell_limit(bid, lg["tick"], lg["type"])
+
+
+def _order_leg(lv, pos, lg, kind, side, qty, stamp):
+    n = len(pos["orders"]) + 1
+    tag = f"AL{pos['id']}{kind}{lg['i']}{n}"                           # unique per order, saved before sending
+    attempt = 1 + sum(1 for o in lv["orders"] if o["pos_id"] == pos["id"] and o["leg"] == lg["i"] and o["kind"] == kind)
+    lv["orders"].append({"tag": tag, "pos_id": pos["id"], "leg": lg["i"], "kind": kind, "side": side, "qty": int(qty),
+                         "limit": _price(lv, lg, side), "status": "NEW", "broker_id": None, "filled": 0, "avg": None,
+                         "applied": 0, "applied_value": 0.0, "created": stamp, "sent_at": None, "msg": "",
+                         "attempt": attempt, "sym": lg["sym"]})
     pos["orders"].append(tag)
 
 
-def _request_exit(lv, s, pos, stamp, quotes=None):
-    working = [o for o in lv["orders"] if o["pos_id"] == pos["id"] and o["status"] in ACTIVE]
-    for o in working:
-        if o["kind"] == "ENTRY":
-            o["status"] = "CANCEL_REQ" if o["status"] in ("WORKING", "UNKNOWN") else o["status"]
+def _send_phase(lv, s, pos, stamp):
+    legs = [lg for lg in pos["legs"] if _phase(lg) == pos["phase"] and lg["want"]]
+    if pos["phase"] == 2:
+        p1 = [lg for lg in pos["legs"] if _phase(lg) == 1 and lg["want"]]
+        frac = min((abs(lg["qty"]) / lg["want"] for lg in p1), default=1)
+        for lg in legs:
+            lg["want"] = int(lg["want"] * frac) // lg["lot"] * lg["lot"]
+        legs = [lg for lg in legs if lg["want"]]
+    for lg in legs:
+        _order_leg(lv, pos, lg, "N", "BUY" if lg["side"] > 0 else "SELL", lg["want"], stamp)
+    if legs:
+        event(s, "entry orders queued", f"{pos['name']}: " + ", ".join(
+            f"{'BUY' if lg['side'] > 0 else 'SELL'} {lg['want'] // lg['lot']} lot {lg['sym']}" for lg in legs), "green")
+    return bool(legs)
+
+
+def _request_exit(lv, s, pos, stamp):
+    """Cancel unfinished entries, then close risk legs (futures) first, protection last."""
+    for o in lv["orders"]:
+        if o["pos_id"] == pos["id"] and o["kind"] in ("N", "H") and o["status"] in ACTIVE:
             if o["status"] == "NEW":
-                o["status"], o["msg"] = "CANCELLED", "paper twin closed before sending"
-    if pos["qty"] <= 0:
-        if not any(o["status"] in ACTIVE for o in lv["orders"] if o["pos_id"] == pos["id"]):
-            pos["state"], pos["closed_at"] = "FAILED", stamp
-        else:
-            pos["state"] = "CANCELLING"
+                o["status"], o["msg"] = "CANCELLED", "not sent – position closing"
+            else:
+                o["status"] = "CANCEL_REQ"
+    pos["state"] = "EXIT_PENDING" if pos["state"] != "CHECK_IIFL" else pos["state"]
+    _next_exit(lv, s, pos, stamp)
+
+
+def _next_exit(lv, s, pos, stamp):
+    if any(o["status"] in ACTIVE for o in lv["orders"] if o["pos_id"] == pos["id"]):
+        return                                                       # wait for working orders to finish
+    open_legs = [lg for lg in pos["legs"] if lg["qty"]]
+    if not open_legs:
+        _close(lv, s, pos, stamp)
         return
-    if any(o["kind"] == "EXIT" and o["status"] in ACTIVE for o in working):
-        return
-    q = (quotes or {}).get(pos["iid"])
-    bid = q["bid"] if q else (lv["quotes"].get(pos["iid"]) or [pos["entry"]])[0]
-    attempt = 1 + sum(1 for o in lv["orders"] if o["pos_id"] == pos["id"] and o["kind"] == "EXIT")
-    _new_order(lv, pos, "EXIT", "SELL", pos["qty"], sell_limit(bid, pos["tick"]), stamp, attempt)
-    pos["state"] = "EXIT_PENDING"
-    event(s, "exit order queued", f"SELL {pos['qty']} {pos['sym']} ({pos['reason'] or 'exit'})", "muted")
+    first = [lg for lg in open_legs if _phase(lg) == 2] or open_legs
+    for lg in first:
+        tries = sum(1 for o in lv["orders"] if o["pos_id"] == pos["id"] and o["leg"] == lg["i"] and o["kind"] == "X")
+        if tries >= MAX_EXIT_ATTEMPTS:
+            lv["halt"] = f"could not exit {lg['sym']} after {MAX_EXIT_ATTEMPTS} tries – exit it in the IIFL app"
+            pos["state"] = "CHECK_IIFL"
+            event(s, "HALT", lv["halt"], "red")
+            return
+        _order_leg(lv, pos, lg, "X", "SELL" if lg["qty"] > 0 else "BUY", abs(lg["qty"]), stamp)
+    event(s, "exit orders queued", f"{pos['name']}: close {_leg_text(pos)} ({pos['reason'] or 'exit'})", "muted")
 
 
 # ------------------------------------------------------------------ worker side
@@ -192,7 +284,7 @@ def plan(s, now):
     stamp = _ts(now)
     t = now.astimezone(IST).strftime("%H:%M")
     paper_ids = {p["id"] for p in s.get("positions", [])}
-    for pos in lv["positions"]:
+    for pos in _open_positions(lv):
         if pos["state"] == "OPEN" and (pos["id"] not in paper_ids or t >= "15:15"):
             pos["reason"] = pos["reason"] or ("15:15 safety exit" if t >= "15:15" else "paper twin missing")
             _request_exit(lv, s, pos, stamp)
@@ -205,7 +297,8 @@ def plan(s, now):
 
 
 def payload(o, pos):
-    return [{"instrumentId": str(pos["iid"]), "exchange": pos["exchange"], "transactionType": o["side"],
+    lg = pos["legs"][o["leg"]]
+    return [{"instrumentId": str(lg["iid"]), "exchange": lg["exchange"], "transactionType": o["side"],
              "quantity": str(int(o["qty"])), "orderComplexity": "REGULAR", "product": PRODUCT, "orderType": "LIMIT",
              "price": f"{o['limit']:.2f}", "validity": "DAY", "orderTag": o["tag"]}]
 
@@ -223,12 +316,13 @@ def record_send(s, tag, res, now):
         o["status"] = "UNKNOWN"
     elif out == "SESSION":
         lv["session"] = "EXPIRED"
-        o["status"] = "NEW" if o["kind"] == "EXIT" else "REJECTED"
+        o["status"] = "NEW" if o["kind"] == "X" else "REJECTED"
         o["msg"] = "IIFL session expired – " + o["msg"]
-        _after_dead_order(lv, s, o, now)
+        if o["status"] != "NEW":
+            _after_dead_order(lv, s, o, now)
     else:
         o["status"] = "REJECTED"
-        event(s, "order rejected", f"{o['side']} {o['qty']} ({o['tag']}): {o['msg']}", "red")
+        event(s, "order rejected", f"{o['side']} {o['qty']} {o['sym']} ({o['tag']}): {o['msg']}", "red")
         _after_dead_order(lv, s, o, now)
 
 
@@ -251,21 +345,24 @@ def reconcile(s, book, now):
                 o["status"] = "UNCONFIRMED"
                 lv["halt"] = f"order {o['tag']} not found at IIFL – check the IIFL app"
                 event(s, "HALT", lv["halt"], "red")
+                pos = next((p for p in lv["positions"] if p["id"] == o["pos_id"]), None)
+                if pos:
+                    pos["state"] = "CHECK_IIFL"
             continue
         o["broker_id"] = o["broker_id"] or r["broker_order_id"]
         if o["status"] in ("UNKNOWN", "SENDING"):
             o["status"] = "WORKING"
         _apply_fill(lv, s, o, int(r.get("filled_qty") or 0), r.get("avg_price"), now)
         st = r.get("status")
-        if st == "COMPLETE" or (o["filled"] >= o["qty"]):
+        if st == "COMPLETE" or o["filled"] >= o["qty"]:
             o["status"] = "COMPLETE"
         elif st in ("CANCELLED", "REJECTED"):
             o["status"] = st
             if st == "REJECTED":
                 o["msg"] = r.get("reject_reason") or o["msg"]
-                event(s, "order rejected", f"{o['side']} {o['qty']} ({o['tag']}): {o['msg']}", "red")
+                event(s, "order rejected", f"{o['side']} {o['qty']} {o['sym']} ({o['tag']}): {o['msg']}", "red")
         else:
-            ttl = ENTRY_TTL if o["kind"] == "ENTRY" else EXIT_TTL
+            ttl = EXIT_TTL if o["kind"] == "X" else ENTRY_TTL
             if o["status"] == "CANCEL_REQ" or _age(o["sent_at"], now) > ttl:
                 cancels.append(o["broker_id"])
                 o["status"] = "CANCEL_REQ"
@@ -278,71 +375,78 @@ def _apply_fill(lv, s, o, filled, avg, now):
     if filled <= o["applied"] or not avg:
         return
     pos = next(p for p in lv["positions"] if p["id"] == o["pos_id"])
+    lg = pos["legs"][o["leg"]]
     delta = filled - o["applied"]
     value_now = filled * float(avg)
-    dval = value_now - o["applied_value"]
+    px = (value_now - o["applied_value"]) / delta
     o["applied"], o["applied_value"], o["filled"], o["avg"] = filled, value_now, filled, float(avg)
-    if o["kind"] == "ENTRY":
-        pos["entry"] = value_now / filled if not pos["qty"] else (pos["entry"] * pos["qty"] + dval) / (pos["qty"] + delta)
-        pos["qty"] += delta
-        event(s, "BOUGHT", f"{delta} {pos['sym']} @ {dval / delta:.2f} (IIFL fill, order {o['broker_id']})", "green")
-    else:
-        pos["qty"] -= delta
-        pos["exit_qty"] += delta
-        pos["exit_value"] += dval
-        event(s, "SOLD", f"{delta} {pos['sym']} @ {dval / delta:.2f} (IIFL fill, order {o['broker_id']})", "green")
-        if pos["qty"] <= 0:
-            _close(lv, s, pos, now)
+    _leg_fill(lg, delta if o["side"] == "BUY" else -delta, px)
+    pos["fills"].append({"ts": _ts(now), "sym": lg["sym"], "side": o["side"], "qty": delta, "px": round(px, 4),
+                         "exchange": lg["exchange"], "type": lg["type"], "note": {"N": "entry", "X": "exit",
+                                                                                  "H": "delta hedge"}[o["kind"]],
+                         "order": o["broker_id"]})
+    event(s, "BOUGHT" if o["side"] == "BUY" else "SOLD",
+          f"{delta} {lg['sym']} @ {px:.2f} (IIFL fill, order {o['broker_id']})", "green")
 
 
 def _after_dead_order(lv, s, o, now):
-    """An order finished (filled, cancelled or rejected): move its position to the next state."""
+    """An order finished (filled, cancelled or rejected): move its position to the next step."""
     pos = next((p for p in lv["positions"] if p["id"] == o["pos_id"]), None)
-    if not pos or pos["state"] in ("CLOSED", "FAILED"):
+    if not pos or pos["state"] in DONE or pos["state"] == "CHECK_IIFL":
         return
-    still = any(x["status"] in ACTIVE for x in lv["orders"] if x["pos_id"] == pos["id"])
-    if o["kind"] == "ENTRY" and not still:
-        if pos["qty"] > 0:
-            pos["state"] = "OPEN"
-            if pos["state"] == "OPEN" and pos.get("reason"):              # paper already closed meanwhile
-                _request_exit(lv, s, pos, _ts(now))
-        else:
-            pos["state"], pos["closed_at"] = "FAILED", _ts(now)
-            event(s, "entry not filled", f"{pos['sym']}: no live position opened ({o['status'].lower()})", "amber")
-        if pos["state"] == "OPEN" and not pos.get("reason"):
-            event(s, "position open", f"{pos['qty']} {pos['sym']} @ {pos['entry']:.2f}", "green")
-    elif o["kind"] == "EXIT" and pos["qty"] > 0 and not still:
-        if o["attempt"] >= MAX_EXIT_ATTEMPTS:
-            lv["halt"] = f"could not exit {pos['sym']} after {MAX_EXIT_ATTEMPTS} tries – exit it in the IIFL app"
-            event(s, "HALT", lv["halt"], "red")
-            pos["state"] = "CHECK_IIFL"
+    if any(x["status"] in ACTIVE for x in lv["orders"] if x["pos_id"] == pos["id"]):
+        return                                                       # siblings still working
+    stamp = _ts(now)
+    if pos["state"] == "EXIT_PENDING":
+        _next_exit(lv, s, pos, stamp)
+        return
+    if pos["state"] != "ENTRY_PENDING":
+        return
+    phase_legs = [lg for lg in pos["legs"] if _phase(lg) == pos["phase"] and lg["want"]]
+    complete = all(abs(lg["qty"]) >= lg["want"] for lg in phase_legs)
+    anything = any(lg["qty"] for lg in pos["legs"])
+    if pos["phase"] == 1:
+        if not anything:
+            pos["state"], pos["closed_at"] = "FAILED", stamp
+            event(s, "entry not filled", f"{pos['name']}: no live position opened", "amber")
             return
-        _request_exit(lv, s, pos, _ts(now))
-    elif pos["state"] == "CANCELLING" and not still:
-        if pos["qty"] > 0:
-            _request_exit(lv, s, pos, _ts(now))
-        else:
-            pos["state"], pos["closed_at"] = "FAILED", _ts(now)
+        pos["phase"] = 2
+        if any(_phase(lg) == 2 and lg["want"] for lg in pos["legs"]) and _send_phase(lv, s, pos, stamp):
+            return
+        if not complete and len(phase_legs) > 1 and len({abs(lg["qty"]) // lg["lot"] for lg in phase_legs}) > 1:
+            pos["reason"] = "legs filled unevenly – unwinding"
+            _request_exit(lv, s, pos, stamp)
+            return
+    elif not complete:                                               # futures leg did not (fully) fill
+        pos["reason"] = "futures leg not filled – unwinding protection"
+        event(s, "structure incomplete", f"{pos['name']}: {pos['reason']}", "amber")
+        _request_exit(lv, s, pos, stamp)
+        return
+    pos["state"] = "OPEN"
+    event(s, "position open", f"{pos['name']}: {_leg_text(pos)}", "green")
+    if pos.get("reason"):                                            # paper already closed meanwhile
+        _request_exit(lv, s, pos, stamp)
 
 
-def _close(lv, s, pos, now):
+def _close(lv, s, pos, stamp):
     from alpha_report import fill_charges
-    qty = pos["exit_qty"]
-    entry_val = pos["entry"] * qty
-    pnl = pos["exit_value"] - entry_val
-    ch = fill_charges({"qty": qty, "px": pos["entry"], "side": "BUY", "exchange": pos["exchange"], "type": "CE"}, 20) + \
-        fill_charges({"qty": qty, "px": pos["exit_value"] / qty, "side": "SELL", "exchange": pos["exchange"], "type": "CE"}, 20)
-    pos.update(state="CLOSED", closed_at=_ts(now), pnl=round(pnl, 2), charges=round(ch, 2), net=round(pnl - ch, 2),
-               exit=round(pos["exit_value"] / qty, 2))
+    pnl = sum(lg["realized"] for lg in pos["legs"])
+    ch = sum(fill_charges(f, 20) for f in pos["fills"])
+    bought = [f for f in pos["fills"] if f["note"] == "entry"]
+    pos.update(state="CLOSED", closed_at=stamp, pnl=round(pnl, 2), charges=round(ch, 2), net=round(pnl - ch, 2),
+               legs_text=", ".join(f"{f['side']} {f['qty']} {f['sym']} @ {f['px']:.2f}" for f in bought))
+    if not pos["fills"]:
+        pos["state"] = "FAILED"
+        return
     lv["closed"].append({k: v for k, v in pos.items()})
     lv["day_pnl"] = round(lv["day_pnl"] + pnl - ch, 2)
-    event(s, "trade closed", f"{pos['sym']} {qty} · {pos['entry']:.2f} → {pos['exit']:.2f} · P&L {pnl:+,.0f} "
-                             f"(net {pnl - ch:+,.0f} after est. charges)", "green" if pnl >= 0 else "red")
+    event(s, "trade closed", f"{pos['name']} {pos['sym']}: P&L {pnl:+,.0f} (net {pnl - ch:+,.0f} after est. charges)",
+          "green" if pnl >= 0 else "red")
     if lv["day_pnl"] <= -abs(lv["max_loss_day"]) and not lv["halt"]:
         lv["halt"] = f"daily live loss limit ₹{lv['max_loss_day']:,.0f} reached"
         event(s, "HALT", lv["halt"] + " – live entries stopped until tomorrow", "red")
-    lv["positions"] = [p for p in lv["positions"] if p["state"] not in ("CLOSED", "FAILED")
-                       or _age(p["closed_at"], now) < 86400]
+    keep = [p for p in lv["positions"] if p["state"] not in DONE or p is pos]
+    lv["positions"] = keep[-50:]
 
 
 # ------------------------------------------------------------------ dashboard actions (locked)
@@ -376,8 +480,8 @@ def action(s, name, body, readiness=None):
         if body.get("confirm") != "EXIT_LIVE":
             raise ValueError("Confirmation required")
         now = datetime.now(timezone.utc)
-        for pos in lv["positions"]:
-            if pos["state"] in ("OPEN", "ENTRY_PENDING"):
+        for pos in _open_positions(lv):
+            if pos["state"] != "CHECK_IIFL":
                 pos["reason"] = "Manual live exit"
                 _request_exit(lv, s, pos, _ts(now))
         for k in lv["armed"]:
@@ -562,7 +666,8 @@ def main(argv=None):
     print(json.dumps({k: lv[k] for k in ("armed", "lots", "max_loss_day", "test", "halt", "day_pnl", "env_ok", "session",
                                          "funds", "funds_at")}, indent=1, default=str))
     for p in lv["positions"]:
-        print("position:", json.dumps({k: p.get(k) for k in ("id", "sym", "state", "want", "qty", "entry", "exit", "pnl")}))
+        print("position:", json.dumps({k: p.get(k) for k in ("id", "name", "state", "pnl", "net")}),
+              json.dumps([{k: lg[k] for k in ("sym", "want", "qty", "entry")} for lg in p.get("legs", [])]))
     for o in lv["orders"][-10:]:
         print("order:", json.dumps({k: o.get(k) for k in ("tag", "kind", "side", "qty", "limit", "status", "broker_id",
                                                            "filled", "avg", "msg")}))

@@ -180,7 +180,7 @@ def build(state, brokerage=20.0):
             "test": lv.get("test"), "halt": lv.get("halt"), "day_pnl": lv.get("day_pnl", 0), "env_ok": lv.get("env_ok"),
             "session": lv.get("session"), "funds": lv.get("funds"), "funds_at": lv.get("funds_at"),
             "positions": lv.get("positions", []), "closed": lv.get("closed", []), "orders": lv.get("orders", [])[-30:],
-            "capable": {"1": "Option momentum"},
+            "capable": {str(k): v for k, v in __import__("alpha_live").LIVE_CAPABLE.items()},
             "totals": {"trades": len(lv.get("closed", [])), "pnl": round(sum(c.get("pnl", 0) for c in lv.get("closed", [])), 2),
                        "net": round(sum(c.get("net", 0) for c in lv.get("closed", [])), 2)}}
     return {"generated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "brokerage_per_order": brokerage,

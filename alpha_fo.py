@@ -253,6 +253,7 @@ def cycle(s, ctx):
             key = f"{a}/{b}"
             fo["pairs"][key] = (fo["pairs"].get(key, []) + [math.log(qa["ltp"] / qb["ltp"])])[-90:]
 
+    ctx["state"] = s
     ctx["allq"] = {**Q, **{f"EQ:{k}": _eq_as_fo(v) for k, v in ctx["eq_quotes"].items()}}
     if s.get("live"):
         import alpha_live
@@ -507,6 +508,9 @@ def _gamma_hedge(p, C, Q, now, ctx):
     p["legs"] = legs_text(p["struct"])
     ctx["event"]("NIFTY · Gamma hedge", f"{'Bought' if side > 0 else 'Sold'} {abs(want)} fut lot(s) @ {px:.1f}; "
                  f"delta was {net / lot:+.2f} lots", "muted")
+    if p.get("live_twin"):
+        import alpha_live
+        alpha_live.on_paper_hedge(ctx["state"], p, ctx)
 
 
 def _adjust(p, lg, signed_units, px):
