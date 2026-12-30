@@ -6,7 +6,7 @@ import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Blueprint, jsonify, request, send_from_directory, session
+from flask import Blueprint, current_app, jsonify, request, send_from_directory, session
 
 import alpha_engine
 import alpha_paper
@@ -68,6 +68,39 @@ def action():
         return jsonify(status="Ok", result=alpha_paper.access(_paper_db(), lambda s: alpha_paper.action(s, body["action"], body.get("payload", {}))))
     except (ValueError, TypeError) as exc:
         return _error(str(exc))
+
+
+@bp.get("/api/alpha/report")
+def report():
+    """Per-strategy report, every fill and the go-live readiness check (read-only)."""
+    import alpha_report
+    try:
+        brokerage = min(100.0, max(0.0, float(request.args.get("brokerage", 20))))
+    except ValueError:
+        brokerage = 20.0
+    return jsonify(status="Ok", result=alpha_report.build(alpha_paper.access(_paper_db()), brokerage))
+
+
+@bp.get("/api/alpha/fills.csv")
+def fills_csv():
+    import csv
+    import io
+    import alpha_report
+    rep = alpha_report.build(alpha_paper.access(_paper_db()), 20.0)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Time (IST)", "Trade #", "Strategy", "Variant", "Instrument", "Side", "Qty", "Lots", "Price", "Value", "Note"])
+    for f in rep["fills"]:
+        w.writerow([f["time"], f["trade"], f["strategy"], f["variant"] or "", f["instrument"], f["side"], f["qty"],
+                    f["lots"] or "", f["price"], f["value"], f["note"]])
+    w.writerow([])
+    w.writerow(["Trade #", "Strategy", "Instrument", "Opened", "Closed", "Hold min", "Paper P&L", "Est. charges", "Net", "Exit reason"])
+    for t in rep["trades"]:
+        w.writerow([t["n"], t["strategy"], t["sym"], t["opened"], t["closed"], t["hold_min"], t["pnl"],
+                    "" if t["charges"] is None else t["charges"], t["net"], t["reason"]])
+    resp = current_app.response_class(buf.getvalue(), mimetype="text/csv")
+    resp.headers["Content-Disposition"] = "attachment; filename=alpha-trades-and-fills.csv"
+    return resp
 
 
 @bp.get("/api/alpha/bridge")

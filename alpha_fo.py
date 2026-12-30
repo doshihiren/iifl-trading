@@ -174,6 +174,12 @@ def mark(pos, quotes):
     return ok
 
 
+def _fill_rec(ts, lg, side, units, px, note=""):
+    return {"ts": ts, "sym": lg["sym"], "side": "BUY" if side > 0 else "SELL", "qty": units,
+            "lots": units // lg["lot"] if lg["lot"] > 1 and lg["exchange"] != "NSEEQ" else None, "px": round(px, 4),
+            "mult": lg["mult"], "exchange": lg["exchange"], "type": lg["type"], "note": note}
+
+
 def legs_text(struct):
     parts = []
     for lg in struct:
@@ -298,6 +304,7 @@ def cycle(s, ctx):
             notes[i] = f"{MAX_PER_DAY[i]} entries used today"
             continue
         try:
+            ctx["mult"] = float(((s.get("settings") or {}).get("size") or {}).get(str(i), 1.0))
             notes[i] = ENTRY[i](s, fo, C, Q, ctx, direction, mom) or "entered"
             if notes[i] == "entered":
                 room -= 1
@@ -324,7 +331,8 @@ def _open(s, ctx, engine, sym, struct, stop, target, margin, extra=None, trail=F
          "legs": legs_text(struct), "qty": sum(lg["units"] for lg in struct), "entry": 0, "mark": 0,
          "margin": round(margin, 2), "pnl": 0.0, "stop": -round(abs(stop), 2), "target": round(target, 2),
          "peak": 0.0, "realized": 0.0, "trail": trail, "opened_at": ctx["stamp"], "quote_at": ctx["stamp"],
-         **(extra or {})}
+         "fills": [_fill_rec(ctx["stamp"], lg, lg["side"], lg["units"], lg["entry"], "entry")
+                   for lg in struct if lg["units"]], **(extra or {})}
     mark(p, ctx["allq"])
     s["positions"].append(p)
     fo["entries"][str(engine)] = fo["entries"].get(str(engine), 0) + 1
@@ -335,6 +343,14 @@ def _open(s, ctx, engine, sym, struct, stop, target, margin, extra=None, trail=F
 
 def _close(s, p, reason, ctx):
     p["legs_closed"] = legs_text(p["struct"])
+    p.setdefault("fills", [])
+    p["leg_detail"] = []
+    for lg in p["struct"]:
+        if lg["units"]:
+            p["fills"].append(_fill_rec(ctx["stamp"], lg, -lg["side"], lg["units"], lg["mark"], "exit"))
+            p["leg_detail"].append({"sym": lg["sym"], "side": "Long" if lg["side"] > 0 else "Short", "qty": lg["units"],
+                                    "entry": round(lg["entry"], 2), "exit": round(lg["mark"], 2),
+                                    "pnl": round((lg["mark"] - lg["entry"]) * lg["side"] * lg["units"] * lg["mult"], 2)})
     s["positions"].remove(p)
     s["exit_requested"] = [x for x in s["exit_requested"] if x != p["id"]]
     rec = {k: v for k, v in p.items() if k != "struct"}
@@ -352,10 +368,12 @@ def _q(C, Q, key, spread=3.0):
 
 
 def _lots(per_lot_risk, ctx, cap=4):
-    b = _budget(ctx)
+    """Lots for one structure: risk budget × the engine's size multiplier (dashboard setting)."""
+    m = ctx.get("mult", 1.0)
+    b = _budget(ctx) * m
     if per_lot_risk <= 0 or per_lot_risk > b * 1.2:
         return 0
-    return max(1, min(cap, int(b // per_lot_risk)))
+    return max(1, min(max(1, int(round(cap * m))), int(b // per_lot_risk) or 1))
 
 
 def _opt_leg(C, Q, key, side, lots):
@@ -475,6 +493,7 @@ def _gamma_hedge(p, C, Q, now, ctx):
     units = abs(want) * lot
     px = _fill(fq, side, units, lot, fut["tick"])
     _adjust(p, fut, side * units, px)
+    p.setdefault("fills", []).append(_fill_rec(ctx["stamp"], fut, side, units, px, "delta hedge"))
     p["hedges"] = p.get("hedges", 0) + 1
     p["legs"] = legs_text(p["struct"])
     ctx["event"]("NIFTY · Gamma hedge", f"{'Bought' if side > 0 else 'Sold'} {abs(want)} fut lot(s) @ {px:.1f}; "
@@ -546,7 +565,7 @@ def _pairs(s, fo, C, Q, ctx, d, mom):
         return "warming up pair history" if n < 30 else "no pair beyond 2.0 z"
     a, b, z = best
     qa, qb = ctx["eq_quotes"][a], ctx["eq_quotes"][b]
-    notional = min(150000, _budget(ctx) * 40)
+    notional = min(150000 * ctx.get("mult", 1.0), _budget(ctx) * ctx.get("mult", 1.0) * 40)
     sa, sb = (-1, 1) if z > 0 else (1, -1)                    # ratio rich → short a, long b
     ua, ub = int(notional // qa["ltp"]), int(notional // qb["ltp"])
     if ua < 1 or ub < 1:

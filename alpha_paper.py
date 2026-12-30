@@ -81,8 +81,21 @@ def action(s, name, body):
                 raise ValueError("Starting points locked after session begins")
             s["peak_equity"]=s["session_start_equity"]=clean["capital"]
             s["history"]=[]
-        s["settings"]=clean
+        s["settings"]={**clean,"size":s["settings"].get("size") or {}}
         risk(s)
+    elif name=="sizes":
+        sz=body.get("size")
+        keys={"EQ",*[str(i) for i in range(len(alpha_fo.ENGINES))]}
+        if not isinstance(sz,dict) or not set(sz)<=keys:
+            raise ValueError("size must map EQ / 0-6 to a multiplier")
+        clean={}
+        for k,v in sz.items():
+            v=float(v)
+            if not .25<=v<=5:
+                raise ValueError("Size multiplier must be between 0.25× and 5×")
+            clean[k]=round(v,2)
+        s["settings"]["size"]={**(s["settings"].get("size") or {}),**clean}
+        event(s,"Position sizes updated",", ".join(f"{'Equity momentum' if k=='EQ' else alpha_fo.ENGINES[int(k)]} {v}×" for k,v in sorted(clean.items())))
     elif name=="engines":
         en=body.get("enabled")
         if not isinstance(en,list) or len(en)!=len(alpha_fo.ENGINES) or not all(isinstance(x,bool) for x in en):
@@ -136,7 +149,9 @@ def exit_position(s,p,q,reason,now):
     px=q["best_bid"]
     realized=round((px-p["entry"])*qty,2)
     s["closed"].append({**p,"qty":qty,"margin":p["entry"]*qty,"pnl":realized,
-                        "exit":px,"reason":reason,"closed_at":stamp(now)})
+                        "exit":px,"reason":reason,"closed_at":stamp(now),
+                        "fills":[{"ts":p["opened_at"],"sym":p["sym"],"side":"BUY","qty":qty,"px":p["entry"],"exchange":"NSEEQ","type":"EQ","note":"entry"},
+                                 {"ts":stamp(now),"sym":p["sym"],"side":"SELL","qty":qty,"px":px,"exchange":"NSEEQ","type":"EQ","note":reason}]})
     p["qty"]-=qty
     event(s,p["sym"]+" · Paper sell",f"{qty} @ {px:.2f}; {reason}; P&L {realized:+,.2f}","green" if realized>=0 else "red")
     if not p["qty"]:
@@ -230,7 +245,8 @@ def cycle(s, quotes, now, market_open, calendar_known=True, fo=None):
             risk_pct={"Conservative":.0015,"Balanced competition":.0025,"Aggressive":.004}[s["settings"]["profile"]]
             dist=px*.005
             size_factor=max(.25,1-s["max_drawdown"]/max(1,s["settings"]["dd"])) if s["settings"]["dynamic"] else 1
-            qty=int(min(eq*risk_pct*size_factor/dist,eq*.2/px,max(0,free)*.9/px,q["best_ask_qty"]*.10,q["best_bid_qty"]*.10))
+            mult=float((s["settings"].get("size") or {}).get("EQ",1.0))
+            qty=int(min(eq*risk_pct*size_factor*mult/dist,eq*min(.5,.2*mult)/px,max(0,free)*.9/px,q["best_ask_qty"]*.10,q["best_bid_qty"]*.10))
             if qty<1:continue
             pid=s["next_id"];s["next_id"]+=1
             p=dict(id=pid,sym=sym,name=STRATEGY,legs=f"Long {qty} shares",qty=qty,entry=px,mark=q["best_bid"],margin=round(qty*px,2),pnl=round((q["best_bid"]-px)*qty,2),
