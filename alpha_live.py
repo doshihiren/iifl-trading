@@ -493,6 +493,10 @@ def run_test(db_path):
         print("LIVE_TRADING and IIFL_TRADING_IP_AUTHORIZED must both be true for this test (see deploy notes).")
         return 1
     now = datetime.now(IST)
+    if not ("09:20" <= now.strftime("%H:%M") <= "15:00") or now.weekday() >= 5:
+        print(f"Not sent: run the test on a trading day between 09:20 and 15:00 IST (now {now:%a %H:%M}). "
+              "After about 15:15 IIFL blocks new intraday orders (RMS: Auto Square Off Block).")
+        return 1
     rows = [r for r in instruments.get_contracts("NSEFO") if str(r.get("underlyingInstrumentSymbol", "")).upper() == "NIFTY"]
     st = alpha_paper.access(db_path)
     fwd = (st.get("fo") or {}).get("fwd") or 26000
