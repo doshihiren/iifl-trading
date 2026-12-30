@@ -45,6 +45,36 @@ def fetch(symbol):
 
 
 _FO = {"day": None, "fo": [], "cur": []}
+_MCX = {"day": None, "rows": []}
+
+
+def mcx_inputs(state, now):
+    """Contracts + real quotes for the MCX commodity engine (only when it is on or holds a position)."""
+    import alpha_fo
+    import alpha_mcx
+    import instruments
+    from market_data import market_quote
+    held = [lg for p in state.get("positions", []) if p.get("kind") == "MCX" for lg in p.get("struct", [])]
+    if not ((state.get("enabled") or []) + [False] * 8)[alpha_mcx.ENGINE] and not held:
+        return None
+    if _MCX["day"] != now.date():
+        _MCX["rows"] = [r for r in instruments.get_contracts(alpha_mcx.EXCHANGE)
+                        if r.get("instrumentType") == "FUTCOM"
+                        and str(r.get("underlyingInstrumentSymbol", "")).upper() in alpha_mcx.COMMOD]
+        _MCX["day"] = now.date()
+    contracts = alpha_mcx.select(_MCX["rows"], now.date())
+    wanted = {m["iid"]: m["exchange"] for m in contracts.values()}
+    wanted.update({lg["iid"]: lg["exchange"] for lg in held})
+    quotes = {}
+    for iid, ex in wanted.items():
+        try:
+            st, body = market_quote(iid, exchange=ex)
+            q = alpha_fo.parse(body, now.timestamp()) if st == 200 else None
+            if q:
+                quotes[iid] = q
+        except Exception as exc:  # noqa: BLE001
+            log.warning("MCX quote %s unavailable (%s)", iid, type(exc).__name__)
+    return {"quotes": quotes, "contracts": contracts}
 
 
 def fo_inputs(state, now):
@@ -92,8 +122,9 @@ def main():
     p.add_argument("--arm",action="store_true")
     p.add_argument("--once",action="store_true")
     args=p.parse_args()
-    os.environ["LIVE_TRADING"]="false"
-    os.environ["IIFL_TRADING_IP_AUTHORIZED"]="false"
+    # Real orders stay OFF unless systemd explicitly sets these to true (live.conf drop-in).
+    os.environ.setdefault("LIVE_TRADING","false")
+    os.environ.setdefault("IIFL_TRADING_IP_AUTHORIZED","false")
     from networking import force_ipv6
     force_ipv6()
     import market_calendar
@@ -118,6 +149,16 @@ def main():
                 now=datetime.now(IST)
                 active=active and market_calendar.market_open(now)
                 state=alpha_paper.access(args.db,lambda s:alpha_paper.cycle(s,quotes,now,active,market_calendar.calendar_known(now.date()),fo))
+                import alpha_mcx
+                mcx_on=alpha_mcx.session_open(now,market_calendar.is_trading_day)
+                if mcx_on:
+                    try:
+                        mcx=mcx_inputs(state,now)
+                        if mcx is not None:
+                            state=alpha_paper.access(args.db,lambda s:alpha_paper.cycle_mcx(s,mcx,now,market_calendar.calendar_known(now.date())))
+                    except Exception as exc:
+                        log.warning("MCX cycle failed (%s)",type(exc).__name__)
+                active=active or mcx_on
                 lv=state.get("live") or {}
                 if any((lv.get("armed") or {}).values()) or any(o.get("status") in ("NEW","SENDING","WORKING","UNKNOWN","CANCEL_REQ") for o in lv.get("orders",[])) \
                         or any(p.get("state") not in ("CLOSED","FAILED") for p in lv.get("positions",[])):
@@ -132,7 +173,8 @@ def main():
                     except Exception as exc:
                         log.exception("LIVE execution error (%s)",type(exc).__name__)
                 log.info("%s | armed=%s | open=%s | closed=%s | equity=%.2f | fo=%s",state["worker_status"],state["running"],len(state["positions"]),len(state["closed"]),state["equity"],
-                         "; ".join(f"{i}:{n}" for i,n in ((state.get("fo") or {}).get("notes") or {}).items())[:300])
+                         ("; ".join(f"{i}:{n}" for i,n in ((state.get("fo") or {}).get("notes") or {}).items())
+                          +" | mcx: "+"; ".join(f"{k}:{n}" for k,n in ((state.get("mcx") or {}).get("notes") or {}).items()))[:400])
             except Exception as exc:
                 log.error("Worker cycle failed (%s)",type(exc).__name__)
                 if args.once:raise

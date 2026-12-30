@@ -37,7 +37,7 @@ const icons={report:'<path d="M4 19V5"/><path d="M4 19h16"/><rect x="7" y="11" w
 const pages=[['dashboard','Overview'],['report','Strategy report'],['trades','Trade log'],['scanner','Opportunity scanner'],['positions','Positions & orders'],['strategies','Strategy engines'],['risk','Risk control'],['backtest','Backtesting'],['logs','Decision activity'],['settings','Settings']];
 $('nav').innerHTML=pages.map(([id,n])=>'<button data-page="'+id+'" class="'+(id==='dashboard'?'active':'')+'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'+icons[id]+'</svg>'+n+'</button>').join('');
 let running=false, settings={capital:1000000,sessions:9,dd:5,loss:1.5},closed=[],positions=[],opp=[],activity=[];
-const engines=[['Protected futures','Directional futures with matching option protection.'],['Option momentum','Directional option entries with liquidity filters.'],['Long & hedged short straddle','Volatility expansion or contraction strategies.'],['Gamma scalping','Long options with simulated dynamic delta hedges.'],['Option spreads','Defined-risk directional option structures.'],['Currency trading','Currency momentum and relative-value signals.'],['Statistical arbitrage','Relative-value pairs and correlation checks.']];
+const engines=[['Protected futures','Directional futures with matching option protection.'],['Option momentum','Directional option entries with liquidity filters.'],['Long & hedged short straddle','Volatility expansion or contraction strategies.'],['Gamma scalping','Long options with simulated dynamic delta hedges.'],['Option spreads','Defined-risk directional option structures.'],['Currency trading','Currency momentum and relative-value signals.'],['Statistical arbitrage','Relative-value pairs and correlation checks.'],['Commodity momentum (MCX)','Gold Mini, Silver Micro and Natural Gas Mini futures on MCX, 09:30–22:30 entries, flat by 23:00. Runs in the evening too.']];
 let enabled=engines.map(()=>false),range='all';
 function toast(t){$('toast').textContent=t;$('toast').classList.add('show');clearTimeout(window.toastTimer);window.toastTimer=setTimeout(()=>$('toast').classList.remove('show'),3000)}
 function log(t,d,c='muted'){activity.unshift([new Date().toLocaleTimeString('en-IN',{hour12:false}),t,d,c]);renderLogs()}
@@ -139,8 +139,8 @@ function status(){
  $('step').disabled=true; $('step').hidden=true;
 }
 function renderEngines(){
- const notes=(serverState&&serverState.fo&&serverState.fo.notes)||{};
- const open=i=>positions.filter(p=>p.kind==='FO'&&p.engine===i).length;
+ const notes=Object.assign({},(serverState&&serverState.fo&&serverState.fo.notes)||{});const mn=(serverState&&serverState.mcx&&serverState.mcx.notes)||{};if(Object.keys(mn).length)notes[7]=Object.entries(mn).map(([k,v])=>k+': '+v).join(' · ');
+ const open=i=>positions.filter(p=>(p.kind==='FO'||p.kind==='MCX')&&p.engine===i).length;
  $('engineGrid').innerHTML='<div class="card"><div class="cardhead"><h2>Equity momentum</h2><span class="chip green">Implemented</span></div><p>Liquid NSE equities, fresh bid/ask, volume momentum, automatic paper entries, risk limits and exits.</p></div>'+
   engines.map((e,i)=>'<div class="card"><div class="cardhead"><h2>'+e[0]+'</h2><span class="chip '+(enabled[i]?'green':'muted')+'">'+(enabled[i]?'Enabled · paper':'Off')+'</span></div><p>'+e[1]+'</p>'+
    '<p class="muted" style="font-size:12px">'+(enabled[i]?(open(i)?'Position open':(notes[i]?'Now: '+notes[i]:'Waiting for the worker')):'Paper engine ready – real IIFL quotes, executable fills')+'</p>'+

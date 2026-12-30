@@ -242,8 +242,10 @@ class TestEngines(Base):
             a.action(self.s, "engines", {"enabled": [True]})
         with self.assertRaises(ValueError):
             a.action(self.s, "engines", {"enabled": [1, 0, 0, 0, 0, 0, 0]})
-        a.action(self.s, "engines", {"enabled": [True] * 7})
-        self.assertEqual(self.s["enabled"], [True] * 7)
+        a.action(self.s, "engines", {"enabled": [True] * 7})            # old 7-engine pages still work
+        self.assertEqual(self.s["enabled"], [True] * 7 + [False])
+        a.action(self.s, "engines", {"enabled": [True] * 8})
+        self.assertEqual(self.s["enabled"], [True] * 8)
 
     def test_no_entries_when_paused_or_after_1430(self):
         self.enable(2)

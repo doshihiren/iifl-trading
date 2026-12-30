@@ -19,7 +19,8 @@ import math
 from datetime import datetime
 
 ENGINES = ("Protected futures", "Option momentum", "Long & hedged short straddle", "Gamma scalping",
-           "Option spreads", "Currency trading", "Statistical arbitrage")
+           "Option spreads", "Currency trading", "Statistical arbitrage", "Commodity momentum (MCX)")
+NSE_ENGINES = range(7)            # index 7 (MCX) is run by alpha_mcx in its own session
 STEP = 50                       # NIFTY strike step
 SPREAD_W, FLY_W = 200, 300      # spread width, iron-fly wing distance (points)
 USD_MULT = 1000                 # USDINR contract = USD 1,000 per lot
@@ -289,14 +290,14 @@ def cycle(s, ctx):
     # ---- new entries
     if not ctx["can_enter"] or not ("09:30" <= t <= "14:30"):
         fo["notes"] = {i: ("waiting for entry hours 09:30–14:30" if ctx["can_enter"] else "entries paused")
-                       for i, on in enumerate(s["enabled"]) if on}
+                       for i, on in enumerate(s["enabled"]) if on and i in NSE_ENGINES}
         return
     open_by = {p["engine"] for p in s["positions"] if p.get("kind") == "FO"}
     room = MAX_FO_OPEN - sum(1 for p in s["positions"] if p.get("kind") == "FO")
     direction, mom = momentum(fo["fut"], ts)
     notes = {}
     for i, on in enumerate(s["enabled"]):
-        if not on:
+        if not on or i not in NSE_ENGINES:
             continue
         if i in open_by:
             notes[i] = "position open"

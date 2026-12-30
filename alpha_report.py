@@ -20,6 +20,7 @@ RATES = {   # kind: (STT on sell, exchange txn, stamp on buy)
     "FUT": (.0002, .0000173, .00002),
     "CUR": (0.0, .0000035, .000001),
     "EQI": (.00025, .0000297, .00003),
+    "COM": (.0001, .000021, .00002),          # MCX non-agri futures: CTT 0.01 % on sell
 }
 READY_RULES = {"min_trades": 15, "min_profit_factor": 1.3, "min_green_day_share": .5, "max_dd_pct": 1.0}
 
@@ -27,6 +28,8 @@ READY_RULES = {"min_trades": 15, "min_profit_factor": 1.3, "min_green_day_share"
 def _kind(f):
     if f.get("exchange") == "NSECURR":
         return "CUR"
+    if f.get("exchange") == "MCXCOMM":
+        return "COM"
     if f.get("exchange") == "NSEEQ" or f.get("type") == "EQ":
         return "EQI"
     return "FUT" if f.get("type") == "XX" else "OPT"
@@ -148,7 +151,8 @@ def build(state, brokerage=20.0):
         groups[t["strategy"]].append(t)
     open_pos = state.get("positions", [])
     names = [EQUITY] + [n for n in ("Protected futures", "Option momentum", "Long & hedged short straddle", "Gamma scalping",
-                                    "Option spreads", "Currency trading", "Statistical arbitrage")]
+                                    "Option spreads", "Currency trading", "Statistical arbitrage",
+                                    "Commodity momentum (MCX)")]
     enabled = state.get("enabled") or []
     rows = []
     for idx, name in enumerate(names):
@@ -189,7 +193,7 @@ def build(state, brokerage=20.0):
             "note": "Paper fills at real IIFL bid/ask. Charges are estimates (STT, exchange, SEBI, stamp, GST + brokerage per "
                     "order). Older derivatives trades closed before 30 Dec 2026 have no per-leg fills, so their charges are unknown. "
                     "Margin: option buys = premium paid (exact); spreads = net debit; iron fly = wing width − credit; "
-                    "futures ≈ 12% of value; USDINR ≈ 3%; stock pairs ≈ 25% intraday – estimates, IIFL's figure can differ."}
+                    "futures ≈ 12% of value; USDINR ≈ 3%; stock pairs ≈ 25% intraday; MCX gold ≈ 8%, silver ≈ 10%, natural gas ≈ 30% – estimates, IIFL's figure can differ."}
 
 
 def text(rep):

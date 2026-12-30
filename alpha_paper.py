@@ -106,8 +106,10 @@ def action(s, name, body):
         event(s,"Position sizes updated",", ".join(f"{'Equity momentum' if k=='EQ' else alpha_fo.ENGINES[int(k)]} {v}×" for k,v in sorted(clean.items())))
     elif name=="engines":
         en=body.get("enabled")
+        if isinstance(en,list) and len(en)==len(alpha_fo.ENGINES)-1:
+            en=en+[False]
         if not isinstance(en,list) or len(en)!=len(alpha_fo.ENGINES) or not all(isinstance(x,bool) for x in en):
-            raise ValueError("enabled must be a list of 7 true/false values")
+            raise ValueError(f"enabled must be a list of {len(alpha_fo.ENGINES)} true/false values")
         s["enabled"]=en
         on=[alpha_fo.ENGINES[i] for i,x in enumerate(en) if x]
         event(s,"Engines updated",(", ".join(on) or "derivatives engines off")+" · paper only, real-quote fills")
@@ -170,6 +172,28 @@ def exit_position(s,p,q,reason,now):
         p["pnl"]=round((px-p["entry"])*p["qty"],2)
         p["legs"]=f"Long {p['qty']} shares"
         if p["id"] not in s["exit_requested"]: s["exit_requested"].append(p["id"])
+
+
+def cycle_mcx(s, mcx, now, calendar_known=True):
+    """MCX session tick (09:00–23:30): commodity paper engine only; NSE logic untouched."""
+    import alpha_mcx
+    s["heartbeat"]=stamp(now)
+    t=now.astimezone(IST).strftime("%H:%M")
+    if not (s.get("enabled") or [])[7:8] or not s["enabled"][7]:
+        if not any(p.get("kind")=="MCX" for p in s["positions"]):
+            return
+    def new_id():
+        pid=s["next_id"];s["next_id"]+=1;return pid
+    size_factor=max(.25,1-s["max_drawdown"]/max(1,s["settings"]["dd"])) if s["settings"]["dynamic"] else 1
+    if not ("09:15"<=t<"15:30"):
+        s["worker_status"]="MCX SESSION" if s["running"] else "MCX SESSION — paused"
+    alpha_mcx.cycle(s,dict(now=now.astimezone(IST),t=t,quotes=mcx.get("quotes",{}),contracts=mcx.get("contracts",{}),
+        stamp=stamp(now),new_id=new_id,profile=s["settings"]["profile"],size_factor=size_factor,
+        can_enter=bool(s["running"] and not s["halt"] and calendar_known),
+        event=lambda a,b,c="muted":event(s,a,b,c),equity=lambda:alpha_engine.equity(s),
+        free=lambda:alpha_engine.equity(s)-sum(p["margin"] for p in s["positions"])))
+    risk(s)
+    s["history"]=(s["history"]+[[stamp(now),round(alpha_engine.equity(s),2)]])[-600:]
 
 
 def cycle(s, quotes, now, market_open, calendar_known=True, fo=None):
@@ -245,7 +269,7 @@ def cycle(s, quotes, now, market_open, calendar_known=True, fo=None):
     risk(s)
     if s["running"] and not s["halt"] and calendar_known and "09:20"<=t<"14:55" and s["sessions_seen"]<=s["settings"]["sessions"] and not s["exit_requested"]:
         for _,sym,q in sorted(candidates,reverse=True):
-            if sum(1 for x in s["positions"] if x.get("kind")!="FO")>=3:break
+            if sum(1 for x in s["positions"] if x.get("kind") not in ("FO","MCX"))>=3:break
             if any(p["sym"]==sym for p in s["positions"]) or now.timestamp()-s["last_entry"].get(sym,0)<300:continue
             eq=alpha_engine.equity(s)
             free=eq-sum(p["margin"] for p in s["positions"])
