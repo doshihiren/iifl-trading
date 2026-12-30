@@ -254,6 +254,9 @@ def cycle(s, ctx):
             fo["pairs"][key] = (fo["pairs"].get(key, []) + [math.log(qa["ltp"] / qb["ltp"])])[-90:]
 
     ctx["allq"] = {**Q, **{f"EQ:{k}": _eq_as_fo(v) for k, v in ctx["eq_quotes"].items()}}
+    if s.get("live"):
+        import alpha_live
+        alpha_live.remember_quotes(s, Q)
     positions = [p for p in s["positions"] if p.get("kind") == "FO"]
     # ---- manage open structures
     for p in positions:
@@ -338,6 +341,9 @@ def _open(s, ctx, engine, sym, struct, stop, target, margin, extra=None, trail=F
     fo["entries"][str(engine)] = fo["entries"].get(str(engine), 0) + 1
     ctx["event"](f"{sym} · {ENGINES[engine]}", f"Paper entry: {p['legs']}; stop {p['stop']:,.0f}, target "
                  f"{p['target']:,.0f}, margin {margin:,.0f}", "green")
+    import alpha_live
+    if engine in alpha_live.LIVE_CAPABLE:
+        alpha_live.on_paper_open(s, p, ctx)
     return None
 
 
@@ -353,6 +359,9 @@ def _close(s, p, reason, ctx):
                                     "pnl": round((lg["mark"] - lg["entry"]) * lg["side"] * lg["units"] * lg["mult"], 2)})
     s["positions"].remove(p)
     s["exit_requested"] = [x for x in s["exit_requested"] if x != p["id"]]
+    if p.get("live_twin"):
+        import alpha_live
+        alpha_live.on_paper_close(s, p, reason, ctx)
     rec = {k: v for k, v in p.items() if k != "struct"}
     rec.update(exit=None, reason=reason, closed_at=ctx["stamp"], pnl=round(p["pnl"], 2))
     s["closed"].append(rec)

@@ -83,6 +83,14 @@ def action(s, name, body):
             s["history"]=[]
         s["settings"]={**clean,"size":s["settings"].get("size") or {}}
         risk(s)
+    elif name.startswith("live_"):
+        import alpha_live,alpha_report
+        engine=int(body.get("engine",-1)) if str(body.get("engine","")).lstrip("-").isdigit() else -1
+        status=None
+        if engine>=0:
+            row=next((r for r in alpha_report.build(s)["strategies"] if r["engine"]==engine),None)
+            status=row["readiness"]["status"] if row else None
+        alpha_live.action(s,name,body,status)
     elif name=="sizes":
         sz=body.get("size")
         keys={"EQ",*[str(i) for i in range(len(alpha_fo.ENGINES))]}

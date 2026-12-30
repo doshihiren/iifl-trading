@@ -118,6 +118,19 @@ def main():
                 now=datetime.now(IST)
                 active=active and market_calendar.market_open(now)
                 state=alpha_paper.access(args.db,lambda s:alpha_paper.cycle(s,quotes,now,active,market_calendar.calendar_known(now.date()),fo))
+                lv=state.get("live") or {}
+                if any((lv.get("armed") or {}).values()) or any(o.get("status") in ("NEW","SENDING","WORKING","UNKNOWN","CANCEL_REQ") for o in lv.get("orders",[])) \
+                        or any(p.get("state") not in ("CLOSED","FAILED") for p in lv.get("positions",[])):
+                    try:
+                        import alpha_live
+                        if active or any(o.get("status")!="COMPLETE" for o in lv.get("orders",[])[-5:]):
+                            alpha_live.execute(args.db)
+                        if time.time()-globals().get("_FUNDS_AT",0)>300:
+                            globals()["_FUNDS_AT"]=time.time()
+                            alpha_live.refresh_funds(args.db)
+                        state=alpha_paper.access(args.db)
+                    except Exception as exc:
+                        log.exception("LIVE execution error (%s)",type(exc).__name__)
                 log.info("%s | armed=%s | open=%s | closed=%s | equity=%.2f | fo=%s",state["worker_status"],state["running"],len(state["positions"]),len(state["closed"]),state["equity"],
                          "; ".join(f"{i}:{n}" for i,n in ((state.get("fo") or {}).get("notes") or {}).items())[:300])
             except Exception as exc:
