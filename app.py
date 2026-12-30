@@ -1251,6 +1251,11 @@ import swing_bot_page  # noqa: E402
 app.register_blueprint(swing_bot_page.bp)
 
 
+# ---- Awelion Alpha (isolated demo/replay, read-only IIFL bridge) ----
+import alpha_page  # noqa: E402
+app.register_blueprint(alpha_page.bp)
+
+
 if __name__ == "__main__":
 
     app.run(
